@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Zap, BrainCircuit, AlertCircle, RefreshCw } from 'lucide-react';
 import { deploymentsApi } from '../api/client';
+import { primaryMetric } from '../api/records';
 import { useToast } from '../contexts/ToastContext';
 import PredictPlaygroundDrawer, { type SelectedEndpoint } from '../components/PredictPlaygroundDrawer';
 
@@ -42,23 +43,6 @@ export default function ModelsPage() {
 
   useEffect(() => { fetchDeployments(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const formatMetric = (key: string, val: number): string => {
-    const pctKeys = ['accuracy', 'r2', 'roc_auc', 'f1', 'precision', 'recall', 'auc'];
-    if (pctKeys.some((k) => key.toLowerCase().includes(k))) return (val * 100).toFixed(1) + '%';
-    return val.toFixed(4);
-  };
-
-  const getPrimaryMetric = (metrics?: Record<string, number>): string => {
-    if (!metrics || Object.keys(metrics).length === 0) return '—';
-    const priority = ['accuracy', 'roc_auc', 'r2', 'f1', 'auc'];
-    for (const key of priority) {
-      const found = Object.entries(metrics).find(([k]) => k.toLowerCase().includes(key));
-      if (found) return formatMetric(found[0], found[1]);
-    }
-    const [k, v] = Object.entries(metrics)[0];
-    return formatMetric(k, v);
-  };
-
   return (
     <div className="page-body">
       <PredictPlaygroundDrawer
@@ -69,7 +53,7 @@ export default function ModelsPage() {
       <div className="page-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <div>
           <h1 className="page-title">Model Registry &amp; Active Endpoints</h1>
-          <p className="page-desc">Production deployed machine learning models with live monitoring metrics</p>
+          <p className="page-desc">Deployment records and their latest serving statistics</p>
         </div>
         <button
           className="btn btn-secondary"
@@ -114,7 +98,7 @@ export default function ModelsPage() {
                   <th>Model Architecture</th>
                   <th>Project Scope</th>
                   <th>Status</th>
-                  <th>Accuracy / Score</th>
+                  <th>Recorded metric</th>
                   <th>Avg Latency</th>
                   <th>Inference Calls</th>
                   <th style={{ textAlign: 'right' }}>Actions</th>
@@ -140,16 +124,16 @@ export default function ModelsPage() {
                       </span>
                     </td>
                     <td>
-                      <strong style={{ color: '#0284c7' }}>{getPrimaryMetric(m.metrics)}</strong>
+                      <strong style={{ color: '#0284c7' }}>{primaryMetric(m.metrics)}</strong>
                     </td>
                     <td>
                       <strong>
-                        {m.avg_latency_ms != null && m.avg_latency_ms > 0
+                        {m.avg_latency_ms != null && Boolean(m.request_count)
                           ? Math.round(m.avg_latency_ms) + 'ms'
                           : '—'}
                       </strong>
                     </td>
-                    <td>{m.request_count != null ? m.request_count.toLocaleString() : '0'}</td>
+                    <td>{m.request_count != null ? m.request_count.toLocaleString() : '—'}</td>
                     <td style={{ textAlign: 'right' }}>
                       <button
                         className="btn btn-sm btn-primary"

@@ -66,20 +66,8 @@ class TrainingEngine:
                     "training_time": round(time.time() - start_time, 2),
                 }
 
-            # Combine train+val for cross-val scoring in objective
-            X_full = pd.concat([X_train, X_val], ignore_index=True)
-            y_full = pd.concat([y_train, y_val], ignore_index=True)
-
-            # Ensure non-negative inputs for algorithms that require counts/non-negative features
-            if algorithm_name in ["naive_bayes_multinomial", "multinomial_nb", "complement_nb"]:
-                min_full = float(X_full.min().min())
-                if min_full < 0:
-                    shift = abs(min_full) + 1e-4
-                    X_full = X_full + shift
-                    X_train = X_train + shift
-                    X_val = X_val + shift
-
-            n_cv_splits = 5 if len(X_full) >= 500 else 3
+            # Never include the validation partition in tuning or fitting.
+            n_cv_splits = 5 if len(X_train) >= 500 else 3
 
             study = optuna.create_study(
                 direction=direction,
@@ -89,6 +77,7 @@ class TrainingEngine:
 
             def objective(trial):
                 params = self._suggest_params(trial, algorithm_name, algo_info, problem_type, training_stage)
+                trial.set_user_attr("model_params", params)
                 model = self._create_model(algorithm_name, algo_info, problem_type, params)
 
                 try:
@@ -96,17 +85,17 @@ class TrainingEngine:
                     if is_classification:
                         cv = StratifiedKFold(n_splits=n_cv_splits, shuffle=True, random_state=42)
                         scores = cross_val_score(
-                            model, X_full, y_full, cv=cv,
-                            scoring="f1_weighted", error_score=0.0, n_jobs=1
+                            model, X_train, y_train, cv=cv,
+                            scoring="f1_weighted", error_score="raise", n_jobs=1
                         )
                         return float(np.mean(scores))
                     else:
                         cv = KFold(n_splits=n_cv_splits, shuffle=True, random_state=42)
                         scores = cross_val_score(
-                            model, X_full, y_full, cv=cv,
-                            scoring="neg_mean_squared_error", error_score=float("-inf"), n_jobs=1
+                            model, X_train, y_train, cv=cv,
+                            scoring="neg_mean_squared_error", error_score="raise", n_jobs=1
                         )
-                        return float(np.mean(scores))
+                        return -float(np.mean(scores))
                 except Exception as e:
                     logger.warning(f"Trial failed for {algorithm_name}: {e}")
                     return float("-inf") if is_classification else float("inf")
@@ -116,7 +105,7 @@ class TrainingEngine:
             effective_trials = max(n_trials, int(n_trials * stage_trial_multiplier.get(training_stage, 1.0)))
             study.optimize(objective, n_trials=effective_trials, show_progress_bar=False)
 
-            if not study.trials or all(t.state.name == "FAIL" for t in study.trials):
+            if not any(t.value is not None and np.isfinite(t.value) for t in study.trials):
                 return {
                     "status": "failed",
                     "algorithm_name": algorithm_name,
@@ -124,10 +113,9 @@ class TrainingEngine:
                     "training_time": round(time.time() - start_time, 2),
                 }
 
-            # Train final model with best params on FULL data (train+val) for max accuracy
-            best_params = study.best_params
+            best_params = study.best_trial.user_attrs["model_params"]
             final_model = self._create_model(algorithm_name, algo_info, problem_type, best_params)
-            final_model.fit(X_full, y_full)  # Refit on all available data
+            final_model.fit(X_train, y_train)
 
             # Evaluate on held-out val set (from original split)
             metrics = self._evaluate_model(final_model, X_val, y_val, problem_type)
@@ -188,21 +176,22 @@ class TrainingEngine:
             elif ptype == "categorical":
                 params[param_name] = trial.suggest_categorical(param_name, config["choices"])
 
-        # Add fixed / essential params
+        # Add fixed / essential params (single-threaded per model to avoid fork/OpenMP deadlocks in workers)
         if algo_name == "xgboost":
             params["eval_metric"] = "logloss" if "classification" in problem_type else "rmse"
             params["verbosity"] = 0
             params["random_state"] = 42
-            params["n_jobs"] = -1
+            params["n_jobs"] = 1
         elif algo_name == "lightgbm":
             params["verbose"] = -1
             params["force_row_wise"] = True
             params["random_state"] = 42
-            params["n_jobs"] = -1
+            params["n_jobs"] = 1
         elif algo_name == "catboost":
             params["verbose"] = 0
             params["allow_writing_files"] = False
             params["random_state"] = 42
+            params["thread_count"] = 1
         elif algo_name == "logistic_regression":
             params["max_iter"] = params.get("max_iter", 2000)
             # Ensure valid solver/penalty combinations
@@ -215,7 +204,7 @@ class TrainingEngine:
         elif algo_name in ["random_forest", "extra_trees", "gradient_boosting", "adaboost", "bagging"]:
             params["random_state"] = 42
             if algo_name in ["random_forest", "extra_trees"]:
-                params["n_jobs"] = -1
+                params["n_jobs"] = 1
         elif algo_name == "mlp":
             params["random_state"] = 42
             params["early_stopping"] = True
@@ -252,10 +241,15 @@ class TrainingEngine:
         if algo_name in ["svm", "nu_svc"] and is_clf:
             clean_params["probability"] = True
 
-        return model_class(**clean_params)
+        model = model_class(**clean_params)
+        if algo_name in {"naive_bayes_multinomial", "multinomial_nb", "complement_nb"}:
+            from sklearn.pipeline import make_pipeline
+            from sklearn.preprocessing import MinMaxScaler
+            return make_pipeline(MinMaxScaler(clip=True), model)
+        return model
 
     def _evaluate_model(self, model, X_val, y_val, problem_type: str) -> Dict[str, Any]:
-        """Evaluate model and return metrics with threshold optimization."""
+        """Evaluate the same predict method used by deployed endpoints."""
         y_pred = model.predict(X_val)
         metrics = {}
 
@@ -266,23 +260,12 @@ class TrainingEngine:
             metrics["precision"] = round(float(precision_score(y_val, y_pred, average=avg, zero_division=0)), 4)
             metrics["recall"] = round(float(recall_score(y_val, y_pred, average=avg, zero_division=0)), 4)
 
-            # AUC and threshold optimization for binary classification
+            # Area under the ROC curve
             try:
                 if hasattr(model, "predict_proba"):
                     y_proba = model.predict_proba(X_val)
                     if len(np.unique(y_val)) == 2:
                         metrics["auc_roc"] = round(float(roc_auc_score(y_val, y_proba[:, 1])), 4)
-                        # Threshold tuning to maximize accuracy / F1
-                        best_thresh = 0.5
-                        best_f1 = metrics["f1_score"]
-                        for t in np.linspace(0.2, 0.8, 13):
-                            t_pred = (y_proba[:, 1] >= t).astype(int)
-                            t_f1 = float(f1_score(y_val, t_pred, average="binary", zero_division=0))
-                            if t_f1 > best_f1:
-                                best_f1 = t_f1
-                                best_thresh = float(t)
-                        metrics["optimal_threshold"] = round(best_thresh, 2)
-                        metrics["f1_score"] = round(best_f1, 4)
                     else:
                         metrics["auc_roc"] = round(float(roc_auc_score(y_val, y_proba, multi_class="ovr", average="weighted")), 4)
             except Exception:
@@ -325,9 +308,9 @@ class TrainingEngine:
 
         return None
 
-    def save_model(self, model, project_id: int, model_name: str) -> str:
+    def save_model(self, model, project_id: int, model_name: str, run_id: str = "") -> str:
         """Save trained model to disk."""
-        model_dir = os.path.join(self.model_store_dir, str(project_id))
+        model_dir = os.path.join(self.model_store_dir, str(project_id), run_id)
         os.makedirs(model_dir, exist_ok=True)
         model_path = os.path.join(model_dir, f"{model_name}.pkl")
         with open(model_path, "wb") as f:

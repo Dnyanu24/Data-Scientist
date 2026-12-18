@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Body
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.api.deps import get_db, get_current_user
+from app.api.deps import get_db, get_current_user, owned
 from app.models.models import (
     Project, Experiment, TrainedModel, BackgroundTask, User,
     PipelinePhase, ModelStatus
@@ -14,6 +14,20 @@ from app.workers.dispatcher import dispatch_task
 from app.workers.tasks import train_models_task
 
 router = APIRouter()
+
+
+@router.get("/experiments/")
+async def list_workspace_experiments(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Any:
+    """List the owner's experiments without loading full project reports."""
+    stmt = owned(Experiment, current_user).with_only_columns(
+        Experiment.id, Experiment.project_id, Project.name.label("project_name"),
+        Experiment.algorithm_name, Experiment.training_stage,
+        Experiment.metrics, Experiment.status, Experiment.training_time,
+    ).order_by(Experiment.created_at.desc())
+    return [dict(row) for row in (await db.execute(stmt)).mappings()]
 
 
 @router.post("/projects/{project_id}/train")
@@ -88,7 +102,7 @@ async def list_experiments(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """List all experiment runs for a project."""
-    stmt = select(Experiment).filter(Experiment.project_id == project_id).order_by(Experiment.created_at.desc())
+    stmt = owned(Experiment, current_user).filter(Experiment.project_id == project_id).order_by(Experiment.created_at.desc())
     result = await db.execute(stmt)
     experiments = result.scalars().all()
     return [ExperimentResponse.model_validate(e) for e in experiments]
@@ -105,7 +119,7 @@ async def get_model_leaderboard(
     Returns all trained and evaluated models ranked by primary metric,
     highlighting the recommended champion model and ensemble models.
     """
-    stmt = select(TrainedModel).filter(
+    stmt = owned(TrainedModel, current_user).filter(
         TrainedModel.project_id == project_id,
         TrainedModel.status.in_([ModelStatus.TRAINED, ModelStatus.EVALUATED, ModelStatus.REGISTERED, ModelStatus.DEPLOYED])
     )
@@ -113,10 +127,10 @@ async def get_model_leaderboard(
     models = result.scalars().all()
 
     # Determine problem type for sorting
-    proj_stmt = select(Project).filter(Project.id == project_id)
+    proj_stmt = select(Project).filter(Project.id == project_id, Project.owner_id == current_user.id)
     proj_res = await db.execute(proj_stmt)
     project = proj_res.scalars().first()
-    is_classification = project and "classification" in str(project.problem_type or "")
+    is_classification = project and "classification" in (project.problem_type or "")
 
     def get_sort_key(m):
         metrics = m.metrics or {}
@@ -141,7 +155,7 @@ async def get_model_details(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Get full details, hyperparameters, and metrics of a trained model."""
-    stmt = select(TrainedModel).filter(TrainedModel.id == model_id)
+    stmt = owned(TrainedModel, current_user).filter(TrainedModel.id == model_id)
     result = await db.execute(stmt)
     model = result.scalars().first()
     if not model:
@@ -157,7 +171,7 @@ async def get_model_evaluation(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Phase 8: Comprehensive Model Evaluation Report (Confusion Matrix, ROC, Classification Report)."""
-    stmt = select(TrainedModel).filter(TrainedModel.id == model_id)
+    stmt = owned(TrainedModel, current_user).filter(TrainedModel.id == model_id)
     result = await db.execute(stmt)
     model = result.scalars().first()
     if not model:
@@ -185,7 +199,7 @@ async def get_model_explainability(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Phase 8: Model Explainability (Feature Importance, SHAP Summary, Decision Insights)."""
-    stmt = select(TrainedModel).filter(TrainedModel.id == model_id)
+    stmt = owned(TrainedModel, current_user).filter(TrainedModel.id == model_id)
     result = await db.execute(stmt)
     model = result.scalars().first()
     if not model:
@@ -212,14 +226,14 @@ async def set_best_model(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Designate a specific model as champion and advance project to Phase 9 (Deployed)."""
-    stmt = select(TrainedModel).filter(TrainedModel.id == model_id)
+    stmt = owned(TrainedModel, current_user).filter(TrainedModel.id == model_id)
     result = await db.execute(stmt)
     model = result.scalars().first()
     if not model:
         raise HTTPException(status_code=404, detail="Model not found")
 
     # Clear is_best from other models in project and set on this model
-    all_stmt = select(TrainedModel).filter(TrainedModel.project_id == model.project_id)
+    all_stmt = owned(TrainedModel, current_user).filter(TrainedModel.project_id == model.project_id)
     all_res = await db.execute(all_stmt)
     for m in all_res.scalars().all():
         m.is_best = (m.id == model_id)

@@ -203,16 +203,13 @@ class PreprocessingPipeline:
                     cols = [c for c in step_config["columns"] if c in df.columns]
                     strategy = step_config["strategy"]
                     if strategy == "onehot":
+                        # At inference retain every observed indicator. Alignment to
+                        # training columns removes the training reference level.
+                        for col in cols:
+                            dummies = pd.get_dummies(df[col], prefix=col, drop_first=fit)
+                            df = pd.concat([df.drop(columns=[col]), dummies], axis=1)
                         if fit:
-                            for col in cols:
-                                dummies = pd.get_dummies(df[col], prefix=col, drop_first=True)
-                                df = pd.concat([df.drop(columns=[col]), dummies], axis=1)
-                            self.transformers[f"onehot_cols"] = cols
-                        else:
-                            for col in cols:
-                                if col in df.columns:
-                                    dummies = pd.get_dummies(df[col], prefix=col, drop_first=True)
-                                    df = pd.concat([df.drop(columns=[col]), dummies], axis=1)
+                            self.transformers["onehot_cols"] = cols
                     elif strategy == "label":
                         for col in cols:
                             if col in df.columns:
@@ -287,7 +284,7 @@ class PreprocessingPipeline:
                 self.steps_applied.append(step)
 
             except Exception as e:
-                logger.error(f"Error in preprocessing step '{step}': {e}")
+                raise ValueError(f"Preprocessing step {step} failed: {e}") from e
 
         # Split X and y
         if target_column in df.columns:

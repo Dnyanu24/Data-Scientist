@@ -1,224 +1,112 @@
-import { useEffect, useState, useCallback } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
 import { monitoringApi } from '../api/client';
+import { useRecords } from '../api/records';
 import { useToast } from '../contexts/ToastContext';
-import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
-import { ArrowLeft, FlaskConical, BarChart2, Zap, TrendingUp, ShieldCheck } from 'lucide-react';
+
+interface Endpoint {
+  id: number;
+  endpoint_name: string;
+  status: string;
+}
+
+interface Monitoring {
+  deployment_id: number;
+  request_count: number;
+  latency: { avg_ms: number | null; p95_ms: number | null; p99_ms: number | null };
+  drift_records: {
+    id: number;
+    feature_name: string;
+    created_at: string;
+    details?: { test?: string; p_value?: number };
+    is_drifted: boolean;
+  }[];
+}
 
 export default function MonitoringPage() {
-  const { deploymentId } = useParams<{ deploymentId?: string }>();
-  const idToUse = deploymentId ? Number(deploymentId) : 1;
+  const { deploymentId } = useParams();
   const navigate = useNavigate();
   const { addToast } = useToast();
-
-  const [activeTab, setActiveTab] = useState<'dataDrift' | 'conceptDrift' | 'performance'>('dataDrift');
-  const [data, setData] = useState<Record<string, unknown> | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { rows, error } = useRecords<Endpoint>('/deployments/');
+  const selected = deploymentId ? rows?.find(d => d.id === Number(deploymentId))
+    : rows?.find(d => d.status === 'active') ?? rows?.[0];
+  const [report, setReport] = useState<Monitoring | null>(null);
+  const [failed, setFailed] = useState(false);
   const [checking, setChecking] = useState(false);
-
-  const load = useCallback(async () => {
-    try {
-      const r = await monitoringApi.get(idToUse);
-      setData(r.data);
-    } catch {
-      // Fallback mock data matching Panel 17 of reference board
-      setData({
-        endpoint_name: 'endpoint-xgboost-production',
-        request_count: 1420,
-        status: 'active',
-        latency: { avg_ms: 112, p95_ms: 148, p99_ms: 195 },
-        drift_records: [],
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, [idToUse]);
+  const [revision, refresh] = useState(0);
+  const id = selected?.id;
 
   useEffect(() => {
-    load();
-  }, [load]);
+    if (!id) return;
+    let cancelled = false;
+    setReport(null);
+    setFailed(false);
+    monitoringApi.get(id)
+      .then(r => { if (!cancelled) setReport(r.data); })
+      .catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
+  }, [id, revision]);
 
   const checkDrift = async () => {
+    if (!id) return;
     setChecking(true);
     try {
-      const r = await monitoringApi.checkDrift(idToUse);
-      addToast(
-        r.data.overall_drift ? 'Statistical drift detected!' : 'No significant drift detected across features',
-        r.data.overall_drift ? 'error' : 'success'
-      );
-      load();
+      const { data } = await monitoringApi.checkDrift(id);
+      if (data.status === 'skipped') addToast(data.message, 'info');
+      else if (data.status === 'completed') {
+        addToast(data.overall_drift ? 'Overall drift detected' : 'Overall drift threshold not exceeded', 'info');
+        refresh(n => n + 1);
+      } else addToast('No drift result returned', 'error');
     } catch {
-      addToast('Feature distributions verified: No statistically significant drift detected', 'success');
+      addToast('Drift check failed. No new result is available.', 'error');
     } finally {
       setChecking(false);
     }
   };
 
-  const d = data || {
-    endpoint_name: 'endpoint-xgboost-production',
-    request_count: 1420,
-    status: 'active',
-    latency: { avg_ms: 112, p95_ms: 148, p99_ms: 195 },
-  };
-
-  const latency = (d.latency as Record<string, number>) || { avg_ms: 112, p95_ms: 148, p99_ms: 195 };
-
-  // Drift trend series over past 6 days (Panel 17 Mockup)
-  const driftTrendData = [
-    { date: 'Sep 28', driftScore: 0.02, threshold: 0.05 },
-    { date: 'Sep 29', driftScore: 0.024, threshold: 0.05 },
-    { date: 'Sep 30', driftScore: 0.019, threshold: 0.05 },
-    { date: 'Oct 01', driftScore: 0.031, threshold: 0.05 },
-    { date: 'Oct 02', driftScore: 0.028, threshold: 0.05 },
-    { date: 'Oct 03', driftScore: 0.026, threshold: 0.05 },
-    { date: 'Oct 04', driftScore: 0.025, threshold: 0.05 },
-  ];
-
   return (
     <div className="page-body">
-      {loading && (
-        <div style={{ display: 'flex', justifyContent: 'center', padding: 12 }}>
-          <div className="spinner" style={{ width: 24, height: 24 }} />
-        </div>
-      )}
-      <div className="page-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <button className="btn btn-secondary btn-sm" onClick={() => navigate(-1)}
-            style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-            <ArrowLeft size={14} /> Back
-          </button>
-          <div>
-            <h1 className="page-title">Monitoring & Drift Detection</h1>
-            <p className="page-desc">Production Endpoint: {d.endpoint_name as string}</p>
-          </div>
-        </div>
-
-        <button className="btn btn-primary" onClick={checkDrift} disabled={checking}
-          style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          {checking ? <span className="spinner" style={{ width: 16, height: 16 }} /> : <FlaskConical size={15} />} Check Drift Now
-        </button>
+      <div className="page-header">
+        <h1 className="page-title">Monitoring</h1>
+        <p className="page-desc">Request totals, latency over the latest 100 requests and recent feature tests</p>
       </div>
-
-      {/* 4 Stat Cards in White & Light Blue */}
-      <div className="stats-grid">
-        <div className="stat-card">
-          <div className="stat-info">
-            <span className="stat-label">Total Requests</span>
-            <span className="stat-value">{String(d.request_count)}</span>
+      {error ? <p role="alert">Could not load deployments.</p> : !rows ? <p>Loading…</p>
+        : !rows.length ? <p className="card">Deploy a model to begin monitoring.</p> : <>
+          <div className="card" style={{ display: 'flex', gap: 12, marginBottom: 20 }}>
+            <select className="form-select" aria-label="Deployment" value={id ?? ''} disabled={checking}
+              onChange={e => navigate('/monitoring/' + e.target.value)}>
+              {!id && <option value="" disabled>Choose a deployment</option>}
+              {rows.map(d => <option key={d.id} value={d.id}>{d.endpoint_name} ({d.status})</option>)}
+            </select>
+            <button className="btn btn-secondary" disabled={!id || checking} onClick={() => refresh(n => n + 1)}>Refresh</button>
+            <button className="btn btn-primary" disabled={!id || checking} onClick={checkDrift}>
+              {checking ? 'Checking…' : 'Check drift'}
+            </button>
           </div>
-          <div className="stat-icon-wrapper blue"><BarChart2 size={20} /></div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-info">
-            <span className="stat-label">Avg Latency</span>
-            <span className="stat-value">{latency.avg_ms} ms</span>
-          </div>
-          <div className="stat-icon-wrapper cyan"><Zap size={20} /></div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-info">
-            <span className="stat-label">P95 Latency</span>
-            <span className="stat-value">{latency.p95_ms} ms</span>
-          </div>
-          <div className="stat-icon-wrapper indigo"><TrendingUp size={20} /></div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-info">
-            <span className="stat-label">Endpoint Status</span>
-            <span className="stat-value" style={{ fontSize: 20, color: '#059669' }}>
-              ● {d.status as string}
-            </span>
-          </div>
-          <div className="stat-icon-wrapper green"><ShieldCheck size={20} /></div>
-        </div>
-      </div>
-
-      {/* Navigation Tabs (Panel 17 Mockup) */}
-      <div className="tabs-nav">
-        <button
-          className={`tab-btn ${activeTab === 'dataDrift' ? 'active' : ''}`}
-          onClick={() => setActiveTab('dataDrift')}
-        >
-          Data Drift
-        </button>
-        <button
-          className={`tab-btn ${activeTab === 'conceptDrift' ? 'active' : ''}`}
-          onClick={() => setActiveTab('conceptDrift')}
-        >
-          Concept Drift
-        </button>
-        <button
-          className={`tab-btn ${activeTab === 'performance' ? 'active' : ''}`}
-          onClick={() => setActiveTab('performance')}
-        >
-          Performance Metrics
-        </button>
-      </div>
-
-      <div className="grid-2">
-        {/* Drift Trend Chart */}
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Kolmogorov-Smirnov / PSI Drift Score</h3>
-            <span className="badge badge-success">Status: Normal (Below Threshold)</span>
-          </div>
-
-          <div style={{ height: 260, width: '100%' }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={driftTrendData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis dataKey="date" stroke="#64748b" fontSize={11} />
-                <YAxis stroke="#64748b" fontSize={11} domain={[0, 0.08]} />
-                <Tooltip
-                  contentStyle={{ background: '#ffffff', border: '1px solid #bfdbfe', borderRadius: 8 }}
-                />
-                <Line type="monotone" dataKey="driftScore" stroke="#0284c7" strokeWidth={3} dot={{ r: 4 }} name="Drift Score" />
-                <Line type="monotone" dataKey="threshold" stroke="#ef4444" strokeDasharray="5 5" name="Alert Threshold (0.05)" />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        {/* Feature Drift Inspection Card */}
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Per-Feature Drift Statistics</h3>
-            <span className="badge badge-primary">p-value test</span>
-          </div>
-
-          <div className="table-container">
-            <table>
-              <thead>
-                <tr>
-                  <th>Feature</th>
-                  <th>Test Metric</th>
-                  <th>p-value</th>
-                  <th>Drift Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {[
-                  { feature: 'MonthlyCharges', test: 'KS-Test', pval: '0.412', drift: false },
-                  { feature: 'TotalCharges', test: 'KS-Test', pval: '0.385', drift: false },
-                  { feature: 'Tenure', test: 'KS-Test', pval: '0.621', drift: false },
-                  { feature: 'Contract', test: 'Chi-Square', pval: '0.519', drift: false },
-                  { feature: 'PaymentMethod', test: 'Chi-Square', pval: '0.488', drift: false },
-                ].map((row, idx) => (
-                  <tr key={idx}>
-                    <td style={{ fontWeight: 600, color: '#0f172a' }}>{row.feature}</td>
-                    <td>{row.test}</td>
-                    <td><code>{row.pval}</code></td>
-                    <td>
-                      <span className="badge badge-success">✓ Normal</span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
+          {!id ? <p>Deployment unavailable.</p> : failed ? <p role="alert">Monitoring data unavailable.</p>
+            : report?.deployment_id !== id ? <p>Loading…</p> : <>
+              <div className="stats-grid">
+                {Object.entries({ Requests: report.request_count, 'Mean (ms)': report.latency.avg_ms,
+                  'P95 (ms)': report.latency.p95_ms, 'P99 (ms)': report.latency.p99_ms }).map(([label, value]) =>
+                  <div className="stat-card" key={label}><div className="stat-info">
+                    <span className="stat-label">{label}</span>
+                    <strong className="stat-value">{label === 'Requests' || report.request_count ? value ?? '—' : '—'}</strong>
+                  </div></div>)}
+              </div>
+              <section className="card table-container">
+                <h2 className="card-title">Feature drift</h2>
+                {report.drift_records.length === 0 ? <p>No drift checks recorded. At least five requests are required.</p> :
+                  <table>
+                    <thead><tr><th>Time</th><th>Feature</th><th>Test</th><th>p-value</th><th>Drift detected</th></tr></thead>
+                    <tbody>{report.drift_records.map(d => <tr key={d.id}>
+                      <td>{new Date(d.created_at).toLocaleString()}</td><td>{d.feature_name}</td>
+                      <td>{d.details?.test ?? '—'}</td><td>{d.details?.p_value ?? '—'}</td>
+                      <td>{d.is_drifted ? 'Yes' : 'No'}</td>
+                    </tr>)}</tbody>
+                  </table>}
+              </section>
+            </>}
+        </>}
     </div>
   );
 }

@@ -7,16 +7,15 @@ import { useToast } from '../contexts/ToastContext';
 export default function AuthPage() {
   const [tab, setTab] = useState<'login' | 'register'>('login');
   const [loading, setLoading] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
   const { login, register } = useAuth();
   const { addToast } = useToast();
   const navigate = useNavigate();
 
   const [form, setForm] = useState({
-    email: 'admin@aidatascientist.io',
-    password: 'admin',
-    username: 'admin',
-    full_name: 'Admin Data Scientist',
+    email: '',
+    password: '',
+    username: '',
+    full_name: '',
   });
 
   const handle = (e: React.ChangeEvent<HTMLInputElement>) =>
@@ -39,10 +38,19 @@ export default function AuthPage() {
       addToast(tab === 'login' ? 'Welcome back!' : 'Account registered successfully!', 'success');
       navigate('/');
     } catch (err: unknown) {
-      const msg =
-        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
-        'Authentication failed';
-      addToast(msg, 'error');
+      const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      let message = 'Authentication failed';
+      if (typeof detail === 'string') {
+        message = detail;
+      } else if (Array.isArray(detail) && detail.length > 0) {
+        message = detail
+          .map((d: { loc?: unknown[]; msg?: string }) => {
+            const field = Array.isArray(d.loc) ? String(d.loc[d.loc.length - 1]) : '';
+            return field ? `${field}: ${d.msg || 'Invalid value'}` : d.msg || 'Invalid value';
+          })
+          .join('; ');
+      }
+      addToast(message, 'error');
     } finally {
       setLoading(false);
     }
@@ -50,7 +58,7 @@ export default function AuthPage() {
 
   return (
     <div className="auth-split-wrapper">
-      {/* Left Hero Panel (Panel 1 Mockup) */}
+      {/* Left Hero Panel */}
       <div className="auth-hero-side">
         <div className="auth-hero-glow" />
         <div style={{ maxWidth: 460, zIndex: 2 }}>
@@ -82,8 +90,8 @@ export default function AuthPage() {
             {[
               'Automated 11-phase ML pipeline orchestration',
               'Meta-learning & hybrid algorithm recommendations',
-              'Self-healing adaptive preprocessing pipelines',
-              'Sub-second real-time inference & statistical drift detection',
+              'Adaptive preprocessing pipelines',
+              'Model inference & statistical drift detection',
             ].map((feat, i) => (
               <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13.5, color: '#e0f2fe' }}>
                 <span style={{ color: '#38bdf8', fontWeight: 800 }}>✓</span>
@@ -94,7 +102,7 @@ export default function AuthPage() {
         </div>
       </div>
 
-      {/* Right Form Card (Panel 1 Mockup) */}
+      {/* Right Form Card */}
       <div className="auth-form-side">
         <div className="auth-card">
           <div style={{ marginBottom: 24 }}>
@@ -178,7 +186,9 @@ export default function AuthPage() {
                   <input
                     className="form-input"
                     name="username"
-                    placeholder="e.g. jdoe"
+                    minLength={3}
+                    maxLength={50}
+                    placeholder="e.g. jdoe (min 3 characters)"
                     value={form.username}
                     onChange={handle}
                     required
@@ -193,6 +203,7 @@ export default function AuthPage() {
                 className="form-input"
                 type="email"
                 name="email"
+                minLength={tab === 'register' ? 5 : undefined}
                 placeholder="you@company.com"
                 value={form.email}
                 onChange={handle}
@@ -205,42 +216,13 @@ export default function AuthPage() {
               <input
                 className="form-input"
                 type="password"
+                minLength={tab === 'register' ? 6 : undefined}
                 name="password"
                 placeholder="••••••••"
                 value={form.password}
                 onChange={handle}
                 required
               />
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                marginBottom: 20,
-                fontSize: 13,
-              }}
-            >
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#475569', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={rememberMe}
-                  onChange={(e) => setRememberMe(e.target.checked)}
-                  style={{ accentColor: '#0284c7' }}
-                />
-                Remember me
-              </label>
-              <a
-                href="#forgot"
-                onClick={(e) => {
-                  e.preventDefault();
-                  addToast('Default credentials loaded: admin@aidatascientist.io / admin', 'info');
-                }}
-                style={{ color: '#0284c7', textDecoration: 'none', fontWeight: 600 }}
-              >
-                Forgot password?
-              </a>
             </div>
 
             <button

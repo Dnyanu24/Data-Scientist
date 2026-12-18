@@ -1,6 +1,7 @@
 """Background Celery tasks for long-running ML operations."""
 import os
 import time
+import uuid
 import json
 import logging
 import pandas as pd
@@ -355,8 +356,8 @@ def recommend_algorithms_task(self, project_id: int, task_id: int):
             raise ValueError("Project not found")
 
         # Get fingerprint
-        dataset = db.query(Dataset).filter(Dataset.project_id == project_id).first()
-        fp = db.query(DatasetFingerprint).filter(DatasetFingerprint.project_id == project_id).first()
+        dataset = db.query(Dataset).filter(Dataset.project_id == project_id).order_by(Dataset.created_at.desc()).first()
+        fp = db.query(DatasetFingerprint).filter(DatasetFingerprint.dataset_id == dataset.id).first() if dataset else None
 
         if not fp:
             raise ValueError("Fingerprint not found. Run fingerprinting first.")
@@ -383,11 +384,14 @@ def recommend_algorithms_task(self, project_id: int, task_id: int):
                         text("""
                             SELECT er.*, 1 - (er.fingerprint_embedding <=> :embedding) as similarity
                             FROM experience_records er
-                            WHERE er.fingerprint_embedding IS NOT NULL
+                            JOIN projects p ON er.project_id = p.id
+                            WHERE p.owner_id = :owner AND p.id != :project AND er.problem_type = :problem
+                              AND er.fingerprint_embedding IS NOT NULL
                             ORDER BY er.fingerprint_embedding <=> :embedding
                             LIMIT 10
                         """),
-                        {"embedding": str(target_embedding)}
+                        {"embedding": str(target_embedding), "owner": project.owner_id, "project": project_id,
+                         "problem": project.problem_type.name if project.problem_type else None}
                     )
                     for row in result:
                         row_dict = dict(row._mapping)
@@ -400,10 +404,16 @@ def recommend_algorithms_task(self, project_id: int, task_id: int):
                             })
                 except Exception as pg_exc:
                     logger.warning(f"Postgres pgvector query failed ({pg_exc}), falling back to in-memory cosine similarity.")
+                    db.rollback()
                     is_postgres = False
 
             if not is_postgres or not historical:
-                experiences = db.query(ExperienceRecord).filter(ExperienceRecord.fingerprint_embedding.isnot(None)).all()
+                experiences = db.query(ExperienceRecord).join(Project).filter(
+                    Project.owner_id == project.owner_id,
+                    Project.id != project_id,
+                    ExperienceRecord.problem_type == project.problem_type,
+                    ExperienceRecord.fingerprint_embedding.isnot(None),
+                ).all()
                 for exp in experiences:
                     exp_emb = list(exp.fingerprint_embedding) if hasattr(exp.fingerprint_embedding, "__iter__") else json.loads(exp.fingerprint_embedding) if isinstance(exp.fingerprint_embedding, str) else []
                     if exp_emb and target_embedding:
@@ -517,8 +527,8 @@ def preprocess_dataset_task(self, project_id: int, task_id: int):
         update_project_phase(project_id, PipelinePhase.PREPROCESSING.value, 0.1)
 
         project = db.query(Project).filter(Project.id == project_id).first()
-        dataset = db.query(Dataset).filter(Dataset.project_id == project_id).first()
-        fp = db.query(DatasetFingerprint).filter(DatasetFingerprint.project_id == project_id).first()
+        dataset = db.query(Dataset).filter(Dataset.project_id == project_id).order_by(Dataset.created_at.desc()).first()
+        fp = db.query(DatasetFingerprint).filter(DatasetFingerprint.dataset_id == dataset.id).first() if dataset else None
 
         if not project or not dataset or not fp:
             raise ValueError("Project, dataset, or fingerprint not found")
@@ -538,10 +548,6 @@ def preprocess_dataset_task(self, project_id: int, task_id: int):
 
         # Apply pipeline
         X, y = pipeline.apply_pipeline(df, steps, project.target_column, fit=True)
-
-        # Save pipeline
-        pipeline_path = os.path.join(settings.MODEL_STORE_DIR, str(project_id), "pipeline.pkl")
-        pipeline.save(pipeline_path)
 
         # Store config
         existing = db.query(PreprocessingConfig).filter(
@@ -638,7 +644,7 @@ def train_models_task(self, project_id: int, task_id: int,
         update_project_phase(project_id, PipelinePhase.TRAINING.value, 0.01, "Loading data...")
 
         project = db.query(Project).filter(Project.id == project_id).first()
-        dataset = db.query(Dataset).filter(Dataset.project_id == project_id).first()
+        dataset = db.query(Dataset).filter(Dataset.project_id == project_id).order_by(Dataset.created_at.desc()).first()
 
         if not project or not dataset:
             raise ValueError("Project or dataset not found")
@@ -649,7 +655,7 @@ def train_models_task(self, project_id: int, task_id: int,
             df = df.dropna(subset=[project.target_column]).reset_index(drop=True)
 
         # Get fingerprint
-        fp = db.query(DatasetFingerprint).filter(DatasetFingerprint.project_id == project_id).first()
+        fp = db.query(DatasetFingerprint).filter(DatasetFingerprint.dataset_id == dataset.id).first() if dataset else None
         fp_data = fp.fingerprint_data if fp else {}
 
         # Build preprocessing pipeline
@@ -658,28 +664,25 @@ def train_models_task(self, project_id: int, task_id: int,
             PreprocessingConfig.project_id == project_id
         ).first()
 
-        if steps_config and steps_config.pipeline_steps:
-            X, y = pipeline.apply_pipeline(df, steps_config.pipeline_steps, project.target_column, fit=True)
-        else:
-            steps = pipeline.build_pipeline(
-                df, project.target_column, project.problem_type or "binary_classification", fp_data
-            )
-            X, y = pipeline.apply_pipeline(df, steps, project.target_column, fit=True)
-
-        # Save pipeline
-        pipeline_path = os.path.join(settings.MODEL_STORE_DIR, str(project_id), "pipeline.pkl")
-        pipeline.save(pipeline_path)
-
-        # Split data
         problem_type = project.problem_type or "binary_classification"
-        if "classification" in problem_type:
-            X_train, X_val, y_train, y_val = train_test_split(
-                X, y, test_size=0.2, random_state=42, stratify=y
-            )
-        else:
-            X_train, X_val, y_train, y_val = train_test_split(
-                X, y, test_size=0.2, random_state=42
-            )
+        target = project.target_column
+        if not target or target not in df.columns:
+            raise ValueError("A valid target column is required for supervised training.")
+        train, validation = train_test_split(
+            df, test_size=0.2, random_state=42,
+            stratify=df[target] if "classification" in problem_type else None,
+        )
+        steps = (steps_config.pipeline_steps if steps_config else None) or pipeline.build_pipeline(
+            train, target, problem_type, fp_data
+        )
+        X_train, y_train = pipeline.apply_pipeline(train, steps, target, fit=True)
+        X_val, y_val = pipeline.apply_pipeline(validation.reset_index(drop=True), steps, target, fit=False)
+
+        # Keep each fit's models and transformations together, including across retries.
+        run_id = uuid.uuid4().hex
+        run_dir = os.path.join(settings.MODEL_STORE_DIR, str(project_id), run_id)
+        pipeline_path = os.path.join(run_dir, "pipeline.pkl")
+        pipeline.save(pipeline_path)
 
         # Get recommendations
         recs = db.query(AlgorithmRecommendation).filter(
@@ -715,7 +718,7 @@ def train_models_task(self, project_id: int, task_id: int,
 
             if result["status"] == "completed":
                 # Save model
-                model_path = engine.save_model(result["model"], project_id, f"{algo}_s1")
+                model_path = engine.save_model(result["model"], project_id, f"{algo}_s1", run_id)
                 result["model_path"] = model_path
 
                 # Store in DB
@@ -743,12 +746,14 @@ def train_models_task(self, project_id: int, task_id: int,
                     training_stage=TrainingStage.STAGE_1,
                     metrics=result["metrics"],
                     training_time=result["training_time"],
-                    num_trials=max_trials_s1,
+                    num_trials=result["n_trials"],
                     status="completed",
                     completed_at=datetime.utcnow(),
-                    dataset_fingerprint_id=fp.id if fp else None,
                 )
+                exp.dataset_fingerprint_id = fp.id if fp else None
                 db.add(exp)
+                db.flush()
+                tm.experiment_id = exp.id
                 db.commit()
 
                 all_results.append(result)
@@ -779,7 +784,7 @@ def train_models_task(self, project_id: int, task_id: int,
             )
 
             if result["status"] == "completed":
-                model_path = engine.save_model(result["model"], project_id, f"{algo}_s2")
+                model_path = engine.save_model(result["model"], project_id, f"{algo}_s2", run_id)
                 result["model_path"] = model_path
 
                 tm = TrainedModel(
@@ -805,11 +810,14 @@ def train_models_task(self, project_id: int, task_id: int,
                     training_stage=TrainingStage.STAGE_2,
                     metrics=result["metrics"],
                     training_time=result["training_time"],
-                    num_trials=max_trials_s2,
+                    num_trials=result["n_trials"],
                     status="completed",
                     completed_at=datetime.utcnow(),
                 )
+                exp.dataset_fingerprint_id = fp.id if fp else None
                 db.add(exp)
+                db.flush()
+                tm.experiment_id = exp.id
                 db.commit()
 
                 stage_2_results.append(result)
@@ -835,7 +843,7 @@ def train_models_task(self, project_id: int, task_id: int,
             )
 
             if result["status"] == "completed":
-                model_path = engine.save_model(result["model"], project_id, f"{algo}_s3")
+                model_path = engine.save_model(result["model"], project_id, f"{algo}_s3", run_id)
 
                 # Evaluate fully
                 eval_result = evaluator.evaluate(result["model"], X_val, y_val, problem_type)
@@ -867,11 +875,14 @@ def train_models_task(self, project_id: int, task_id: int,
                     training_stage=TrainingStage.STAGE_3,
                     metrics=result["metrics"],
                     training_time=result["training_time"],
-                    num_trials=max_trials_s3,
+                    num_trials=result["n_trials"],
                     status="completed",
                     completed_at=datetime.utcnow(),
                 )
+                exp.dataset_fingerprint_id = fp.id if fp else None
                 db.add(exp)
+                db.flush()
+                tm.experiment_id = exp.id
                 db.commit()
 
                 best_models.append(result["model"])
@@ -892,7 +903,7 @@ def train_models_task(self, project_id: int, task_id: int,
                     )
                     if ens_result["status"] == "completed":
                         model_path = engine.save_model(
-                            ens_result["model"], project_id, f"ensemble_{ens_type}"
+                            ens_result["model"], project_id, f"ensemble_{ens_type}", run_id
                         )
                         tm = TrainedModel(
                             project_id=project_id,
@@ -912,32 +923,22 @@ def train_models_task(self, project_id: int, task_id: int,
                 except Exception as e:
                     logger.warning(f"Ensemble {ens_type} failed: {e}")
 
-        # Mark best model
+        # Only score candidates produced by this run.
         all_models = db.query(TrainedModel).filter(
-            TrainedModel.project_id == project_id,
-            TrainedModel.status.in_([ModelStatus.TRAINED, ModelStatus.EVALUATED]),
+            TrainedModel.project_id == project_id, TrainedModel.pipeline_path == pipeline_path,
         ).all()
+        if not all_models:
+            raise ValueError("No candidate completed training. Check the dataset and algorithm dependencies.")
+        db.query(TrainedModel).filter(TrainedModel.project_id == project_id).update({"is_best": False})
+        best_model = max(all_models, key=lambda m: get_metric({"metrics": m.metrics}))
+        best_model.is_best = True
 
-        if all_models:
-            if "classification" in problem_type:
-                best = max(all_models, key=lambda m: (m.metrics or {}).get("f1_score", 0))
-            else:
-                best = min(all_models, key=lambda m: (m.metrics or {}).get("mse", float("inf")))
-            best.is_best = True
-            db.commit()
-
-        # Store experience
-        best_model = db.query(TrainedModel).filter(
-            TrainedModel.project_id == project_id,
-            TrainedModel.is_best == True,
-        ).first()
-
-        if best_model and fp:
+        if fp:
             exp_record = ExperienceRecord(
                 project_id=project_id,
                 problem_type=project.problem_type,
                 dataset_size=fp_data.get("size_category", "medium") if fp_data else "medium",
-                num_features=fp.num_columns,
+                num_features=len(df.columns) - 1,
                 data_quality_score=dataset.data_quality.get("scores", {}).get("overall") if dataset.data_quality else None,
                 best_algorithm=best_model.algorithm_name,
                 best_metrics=best_model.metrics,
@@ -973,9 +974,10 @@ def train_models_task(self, project_id: int, task_id: int,
                         "algorithm_name": best_model.algorithm_name,
                         "metrics": best_model.metrics,
                         "target_column": project.target_column,
+                        "dataset_id": dataset.id,
                     },
                     request_count=0,
-                    avg_latency_ms=12.5,
+                    avg_latency_ms=0.0,
                 )
                 db.add(dep)
                 best_model.status = ModelStatus.DEPLOYED

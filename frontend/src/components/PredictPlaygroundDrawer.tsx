@@ -2,7 +2,7 @@
  * PredictPlaygroundDrawer
  * Slide-over panel for live inference against a deployed model.
  * - Fetches feature metadata from GET /api/v1/deployments/{id}
- * - Renders a dynamic input form from feature_names + sample_input
+ * - Renders a dynamic input form from feature_names + feature_types
  * - POSTs features to /api/v1/deployments/{endpoint_name}/predict
  * - Displays prediction result + latency inline
  */
@@ -19,7 +19,7 @@ export interface SelectedEndpoint {
   project_name?: string;
   metrics?: Record<string, number>;
   feature_names?: string[];
-  sample_input?: Record<string, unknown>;
+  feature_types?: Record<string, unknown>;
 }
 
 interface PredictPlaygroundDrawerProps {
@@ -37,7 +37,7 @@ interface PredictionResult {
 
 /* ─── Helpers ────────────────────────────────────────────────────────── */
 function guessInputType(val: unknown): 'number' | 'text' {
-  return typeof val === 'number' ? 'number' : 'text';
+  return typeof val === 'string' && /^(u?int|float|double)/i.test(val) ? 'number' : 'text';
 }
 
 function parseValue(raw: string, type: 'number' | 'text'): unknown {
@@ -60,7 +60,7 @@ export default function PredictPlaygroundDrawer({
   open,
   onClose,
 }: PredictPlaygroundDrawerProps) {
-  /* Full metadata fetched from the API (may enrich feature_names / sample_input) */
+  /* Full metadata fetched from the API (may enrich feature_names / feature_types) */
   const [meta, setMeta] = useState<SelectedEndpoint | null>(null);
   const [loadingMeta, setLoadingMeta] = useState(false);
 
@@ -87,31 +87,19 @@ export default function PredictPlaygroundDrawer({
     setJsonError(null);
     setLoadingMeta(true);
 
-    deploymentsApi
-      .get(endpoint.id)
-      .then((r) => {
-        const data: SelectedEndpoint = r.data;
+    let cancelled = false;
+    deploymentsApi.get(endpoint.id)
+      .then(r => r.data)
+      .catch(() => endpoint)
+      .then((data: SelectedEndpoint) => {
+        if (cancelled) return;
         setMeta(data);
-        const sample = data.sample_input || {};
-        const initial: Record<string, string> = {};
-        (data.feature_names || []).forEach((f) => {
-          initial[f] = sample[f] !== undefined ? String(sample[f]) : '';
-        });
-        setInputs(initial);
-        setJsonText(JSON.stringify(sample, null, 2));
-      })
-      .catch(() => {
-        /* Fall back to whatever was passed in via props */
-        setMeta(endpoint);
-        const sample = endpoint.sample_input || {};
-        const initial: Record<string, string> = {};
-        (endpoint.feature_names || []).forEach((f) => {
-          initial[f] = sample[f] !== undefined ? String(sample[f]) : '';
-        });
-        setInputs(initial);
-        setJsonText(JSON.stringify(sample, null, 2));
-      })
-      .finally(() => setLoadingMeta(false));
+        setInputs({});
+        setJsonMode(!data.feature_names?.length);
+        setJsonText('{}');
+        setLoadingMeta(false);
+      });
+    return () => { cancelled = true; };
   }, [endpoint?.id, open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* ── Close on Escape ── */
@@ -129,11 +117,11 @@ export default function PredictPlaygroundDrawer({
     const obj: Record<string, unknown> = {};
     (meta.feature_names || []).forEach((f) => {
       const raw = inputs[f] ?? '';
-      const type = guessInputType(meta.sample_input?.[f]);
+      const type = guessInputType(meta.feature_types?.[f]);
       obj[f] = parseValue(raw, type);
     });
     setJsonText(JSON.stringify(obj, null, 2));
-  }, [inputs, jsonMode]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [inputs, jsonMode, meta]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* ── Build features payload ── */
   const buildFeatures = (): Record<string, unknown> | null => {
@@ -150,7 +138,7 @@ export default function PredictPlaygroundDrawer({
     const obj: Record<string, unknown> = {};
     (meta?.feature_names || []).forEach((f) => {
       const raw = inputs[f] ?? '';
-      const type = guessInputType(meta?.sample_input?.[f]);
+      const type = guessInputType(meta?.feature_types?.[f]);
       obj[f] = parseValue(raw, type);
     });
     return obj;
@@ -162,12 +150,16 @@ export default function PredictPlaygroundDrawer({
     const features = buildFeatures();
     if (!features) return;
 
+    if (!jsonMode && featureNames.some(f => !inputs[f]?.trim())) {
+      setPredError('Enter a value for every feature.');
+      return;
+    }
     setPredicting(true);
     setResult(null);
     setPredError(null);
 
     try {
-      const res = await deploymentsApi.predict(endpoint.endpoint_name, features);
+      const res = await deploymentsApi.predict(endpoint.id, features);
       setResult(res.data);
     } catch (err: unknown) {
       const msg =
@@ -187,7 +179,7 @@ export default function PredictPlaygroundDrawer({
 
   const activeEndpoint = meta || endpoint;
   const featureNames = activeEndpoint?.feature_names || [];
-  const sampleInput = activeEndpoint?.sample_input || {};
+  const types = activeEndpoint?.feature_types || {};
 
   /* ─── Render ──────────────────────────────────────────────────────── */
   return (
@@ -380,7 +372,7 @@ export default function PredictPlaygroundDrawer({
                 /* Dynamic form */
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                   {featureNames.map((feat) => {
-                    const inputType = guessInputType(sampleInput[feat]);
+                    const inputType = guessInputType(types[feat]);
                     return (
                       <div key={feat}>
                         <label
@@ -404,9 +396,7 @@ export default function PredictPlaygroundDrawer({
                           onChange={(e) =>
                             setInputs((prev) => ({ ...prev, [feat]: e.target.value }))
                           }
-                          placeholder={
-                            sampleInput[feat] !== undefined ? String(sampleInput[feat]) : feat
-                          }
+                          placeholder={feat}
                           style={{
                             width: '100%',
                             padding: '8px 12px',
@@ -558,15 +548,9 @@ export default function PredictPlaygroundDrawer({
             onClick={() => {
               setResult(null);
               setPredError(null);
-              /* Reset inputs to sample values */
-              if (meta?.feature_names && meta.sample_input) {
-                const reset: Record<string, string> = {};
-                meta.feature_names.forEach((f) => {
-                  reset[f] = meta.sample_input![f] !== undefined ? String(meta.sample_input![f]) : '';
-                });
-                setInputs(reset);
-                setJsonText(JSON.stringify(meta.sample_input, null, 2));
-              }
+              setInputs({});
+              setJsonText('{}');
+              setJsonError(null);
             }}
             disabled={predicting}
           >

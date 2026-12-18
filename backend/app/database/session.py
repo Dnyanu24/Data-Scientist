@@ -8,7 +8,7 @@ from app.core.config import settings
 def _is_sqlite(url: str) -> bool:
     return "sqlite" in url.lower()
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 
 # Async engine for FastAPI
 async_kwargs = {"echo": False}
@@ -74,6 +74,9 @@ class Base(DeclarativeBase):
 
 def init_db():
     """Create all database tables synchronously."""
+    if not _is_sqlite(settings.DATABASE_URL_SYNC):
+        with sync_engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(bind=sync_engine)
 
 

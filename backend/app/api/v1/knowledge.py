@@ -4,8 +4,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
-from app.api.deps import get_db, get_current_user
-from app.models.models import ExperienceRecord, AlgorithmKnowledge, User, TrainedModel, Project
+from app.api.deps import get_db, get_current_user, owned
+from app.models.models import ExperienceRecord, AlgorithmKnowledge, User, TrainedModel, Project, Dataset, Experiment
 from app.services.seed_data import seed_all
 
 router = APIRouter()
@@ -18,7 +18,7 @@ async def list_experiences(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Phase 11: Explore Historical Meta-Learning Experiences & Learned Patterns."""
-    stmt = select(ExperienceRecord).order_by(ExperienceRecord.created_at.desc()).limit(limit)
+    stmt = owned(ExperienceRecord, current_user).order_by(ExperienceRecord.created_at.desc()).limit(limit)
     result = await db.execute(stmt)
     records = result.scalars().all()
     return [
@@ -82,17 +82,19 @@ async def get_knowledge_stats(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Continuous learning repository summary statistics."""
-    exp_count = (await db.execute(select(func.count(ExperienceRecord.id)))).scalar_one()
-    algo_count = (await db.execute(select(func.count(AlgorithmKnowledge.id)))).scalar_one()
-    model_count = (await db.execute(select(func.count(TrainedModel.id)))).scalar_one()
-    proj_count = (await db.execute(select(func.count(Project.id)))).scalar_one()
+    async def count(model):
+        query = select(func.count(model.id))
+        if model is not Project:
+            query = query.join(Project, model.project_id == Project.id)
+        return await db.scalar(query.where(Project.owner_id == current_user.id))
 
     return {
-        "historical_experiments": exp_count,
-        "known_algorithms": algo_count,
-        "total_models_trained": model_count,
-        "total_projects": proj_count,
-        "learning_status": "active",
+        "historical_experiments": await count(ExperienceRecord),
+        "known_algorithms": await db.scalar(select(func.count(AlgorithmKnowledge.id))),
+        "total_models_trained": await count(TrainedModel),
+        "total_projects": await count(Project),
+        "total_datasets": await count(Dataset),
+        "total_experiments": await count(Experiment),
     }
 
 
@@ -100,6 +102,6 @@ async def get_knowledge_stats(
 async def trigger_seed(
     current_user: User = Depends(get_current_user),
 ) -> Any:
-    """Manually trigger or refresh knowledge base seed experiences."""
+    """Refresh algorithm definitions."""
     seed_all()
     return {"status": "success", "message": "Knowledge base seeded successfully."}

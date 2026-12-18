@@ -1,14 +1,20 @@
-import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { projectsApi } from '../api/client';
+import { useRecords } from '../api/records';
+
+interface Dataset {
+  id: number;
+  project_id: number;
+  project_name: string;
+  original_filename: string;
+  file_type: string;
+  num_rows: number | null;
+  num_columns: number | null;
+  profiled: boolean;
+}
 
 export default function DatasetsPage() {
-  const [projects, setProjects] = useState<any[]>([]);
+  const { rows, error } = useRecords<Dataset>('/datasets/');
   const navigate = useNavigate();
-
-  useEffect(() => {
-    projectsApi.list().then((r) => setProjects(r.data.projects || [])).catch(() => {});
-  }, []);
 
   return (
     <div className="page-body">
@@ -18,12 +24,15 @@ export default function DatasetsPage() {
           <p className="page-desc">Ingested tabular datasets, feature profiles, and fingerprints</p>
         </div>
         <button className="btn btn-primary" onClick={() => navigate('/')}>
-          + Upload Dataset
+          Choose Project to Upload
         </button>
       </div>
 
       <div className="card">
-        <div className="table-container">
+        {error ? <p role="alert">Could not load datasets.</p>
+          : !rows ? <p>Loading…</p>
+          : !rows.length ? <p>No datasets yet.</p>
+          : <div className="table-container">
           <table>
             <thead>
               <tr>
@@ -36,23 +45,23 @@ export default function DatasetsPage() {
               </tr>
             </thead>
             <tbody>
-              {projects.map((p) => (
+              {rows.map(p => (
                 <tr key={p.id}>
-                  <td style={{ fontWeight: 700, color: '#0f172a' }}>{p.name} Dataset</td>
-                  <td><code>CSV / XLSX</code></td>
-                  <td>7,043</td>
-                  <td>21</td>
-                  <td><span className="badge badge-success">Profiled & Fingerprinted</span></td>
+                  <td><strong>{p.original_filename}</strong><br />{p.project_name}</td>
+                  <td>{p.file_type.toUpperCase()}</td>
+                  <td>{p.profiled ? p.num_rows?.toLocaleString() ?? '—' : 'Pending profile'}</td>
+                  <td>{p.num_columns ?? '—'}</td>
+                  <td>{p.profiled ? 'Profiled' : 'Uploaded'}</td>
                   <td style={{ textAlign: 'right' }}>
-                    <button className="btn btn-sm btn-outline-primary" onClick={() => navigate(`/projects/${p.id}`)}>
-                      Explore Dataset
+                    <button className="btn btn-sm btn-outline-primary" onClick={() => navigate(`/projects/${p.project_id}`)}>
+                      Open Project
                     </button>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
-        </div>
+        </div>}
       </div>
     </div>
   );

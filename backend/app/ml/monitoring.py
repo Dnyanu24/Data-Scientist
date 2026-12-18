@@ -40,23 +40,12 @@ class DriftMonitor:
                     "drift_type": "data_drift",
                 }
             else:
-                # Chi-squared for categorical
-                ref_counts = ref.value_counts(normalize=True)
-                cur_counts = cur.value_counts(normalize=True)
-                all_cats = set(ref_counts.index) | set(cur_counts.index)
-                ref_freq = [ref_counts.get(c, 0) for c in all_cats]
-                cur_freq = [cur_counts.get(c, 0) for c in all_cats]
-                if sum(cur_freq) > 0:
-                    try:
-                        statistic, p_value = stats.chisquare(
-                            [max(x, 1e-10) for x in cur_freq],
-                            [max(x, 1e-10) for x in ref_freq]
-                        )
-                        is_drifted = bool(p_value < 0.05)
-                    except Exception:
-                        statistic, p_value, is_drifted = 0.0, 1.0, False
-                else:
-                    statistic, p_value, is_drifted = 0.0, 1.0, False
+                # Test observed counts. A constant category cannot be tested.
+                counts = pd.concat([ref.value_counts(), cur.value_counts()], axis=1).fillna(0)
+                if len(counts) < 2:
+                    continue
+                statistic, p_value, _, _ = stats.chi2_contingency(counts.to_numpy())
+                is_drifted = bool(p_value < 0.05)
 
                 results["features"][col] = {
                     "test": "chi_squared",

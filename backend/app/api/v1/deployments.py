@@ -9,11 +9,12 @@ from typing import Any, List, Dict
 from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
-from app.api.deps import get_db, get_current_user
+from app.api.deps import get_db, get_current_user, owned
 from app.models.models import (
     Project, TrainedModel, Deployment, Prediction, PredictionFeedback,
-    User, DeploymentStatus, ModelStatus
+    User, DeploymentStatus, ModelStatus, PipelinePhase
 )
 from app.schemas.schemas import (
     DeploymentResponse, PredictionCreate, PredictionResponse,
@@ -109,14 +110,14 @@ async def deploy_model(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Phase 9: Deploy a trained model as an active inference endpoint."""
-    stmt = select(TrainedModel).filter(TrainedModel.id == model_id)
+    stmt = owned(TrainedModel, current_user).filter(TrainedModel.id == model_id)
     result = await db.execute(stmt)
     model = result.scalars().first()
     if not model:
         raise HTTPException(status_code=404, detail="Model not found")
 
     # Check existing deployment
-    existing_stmt = select(Deployment).filter(Deployment.model_id == model_id)
+    existing_stmt = owned(Deployment, current_user).filter(Deployment.model_id == model_id)
     existing_res = await db.execute(existing_stmt)
     existing = existing_res.scalars().first()
     if existing:
@@ -160,7 +161,11 @@ async def _enrich_deployment(d: Deployment, db: AsyncSession) -> DeploymentRespo
     data = DeploymentResponse.model_validate(d).model_dump()
     model = (await db.execute(select(TrainedModel).filter(TrainedModel.id == d.model_id))).scalars().first()
     project = (await db.execute(select(Project).filter(Project.id == d.project_id))).scalars().first()
-    dataset = (await db.execute(select(Dataset).filter(Dataset.project_id == d.project_id))).scalars().first()
+    dataset_query = select(Dataset).where(Dataset.project_id == d.project_id)
+    config = d.config or {}
+    if config.get("dataset_id"):
+        dataset_query = dataset_query.where(Dataset.id == config["dataset_id"])
+    dataset = await db.scalar(dataset_query.order_by(Dataset.created_at.desc()))
 
     if model:
         data["model_name"] = model.name
@@ -176,29 +181,18 @@ async def _enrich_deployment(d: Deployment, db: AsyncSession) -> DeploymentRespo
         )
 
     feature_names = []
-    sample_input = {}
     if dataset and dataset.columns_info:
         for c in dataset.columns_info:
             cname = c.get("name")
-            target_col = project.target_column if project else None
+            target_col = config.get("target_column") or (project.target_column if project else None)
             if cname and cname != target_col:
                 feature_names.append(cname)
-                sample_val = c.get("sample")
-                if sample_val is not None:
-                    sample_input[cname] = sample_val
-                elif "int" in str(c.get("dtype")):
-                    sample_input[cname] = 3
-                elif "float" in str(c.get("dtype")):
-                    sample_input[cname] = 10.5
-                else:
-                    sample_input[cname] = "Sample"
-
-    if not feature_names and model and model.feature_importance:
-        feature_names = list(model.feature_importance.keys())
-        sample_input = {f: 1.0 for f in feature_names}
-
+    data["feature_types"] = {
+        c["name"]: c.get("dtype", "") for c in (dataset.columns_info or []) if c.get("name") in feature_names
+    } if dataset else {}
     data["feature_names"] = feature_names
-    data["sample_input"] = sample_input
+    if not d.request_count:
+        data["avg_latency_ms"] = None
     return DeploymentResponse(**data)
 
 
@@ -209,7 +203,7 @@ async def list_deployments(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """List deployed endpoints with live database metrics and metadata."""
-    stmt = select(Deployment)
+    stmt = owned(Deployment, current_user)
     if project_id:
         stmt = stmt.filter(Deployment.project_id == project_id)
     result = await db.execute(stmt.order_by(Deployment.created_at.desc()))
@@ -224,7 +218,7 @@ async def get_deployment(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Get deployment details and serving metrics."""
-    stmt = select(Deployment).filter(Deployment.id == deployment_id)
+    stmt = owned(Deployment, current_user).filter(Deployment.id == deployment_id)
     result = await db.execute(stmt)
     deployment = result.scalars().first()
     if not deployment:
@@ -239,7 +233,7 @@ async def deactivate_deployment(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Deactivate a deployment endpoint."""
-    stmt = select(Deployment).filter(Deployment.id == deployment_id)
+    stmt = owned(Deployment, current_user).filter(Deployment.id == deployment_id)
     result = await db.execute(stmt)
     deployment = result.scalars().first()
     if not deployment:
@@ -259,7 +253,7 @@ async def run_direct_prediction(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Phase 9: Real-time inference against deployed champion model or specified endpoint."""
-    stmt = select(Deployment).filter(Deployment.status == DeploymentStatus.ACTIVE)
+    stmt = owned(Deployment, current_user).filter(Deployment.status == DeploymentStatus.ACTIVE)
     if deployment_id:
         stmt = stmt.filter(Deployment.id == deployment_id)
     elif endpoint_name:
@@ -284,34 +278,35 @@ async def run_prediction(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Phase 9: Real-time single or batch inference against deployed model."""
-    stmt = select(Deployment).filter(Deployment.endpoint_name == endpoint_name)
+    stmt = owned(Deployment, current_user).filter(Deployment.endpoint_name == endpoint_name)
     if endpoint_name.isdigit():
-        stmt = select(Deployment).filter(
+        stmt = owned(Deployment, current_user).filter(
             (Deployment.id == int(endpoint_name)) | (Deployment.endpoint_name == endpoint_name)
         )
     result = await db.execute(stmt)
     deployment = result.scalars().first()
 
-    # Fallback lookup if not found directly
-    if not deployment and endpoint_name.isdigit():
-        alt_stmt = select(Deployment).filter(Deployment.model_id == int(endpoint_name))
-        alt_res = await db.execute(alt_stmt)
-        deployment = alt_res.scalars().first()
-
     if not deployment or deployment.status != DeploymentStatus.ACTIVE:
         raise HTTPException(status_code=400, detail=f"Deployment '{endpoint_name}' is not active or does not exist.")
 
     # Fetch model
-    model_stmt = select(TrainedModel).filter(TrainedModel.id == deployment.model_id)
+    model_stmt = owned(TrainedModel, current_user).filter(TrainedModel.id == deployment.model_id)
     model_res = await db.execute(model_stmt)
     model = model_res.scalars().first()
     if not model:
         raise HTTPException(status_code=404, detail="Associated trained model not found.")
 
-    loaded_model, loaded_pipeline = _get_loaded_model_and_pipeline(model)
-
-    start_time = time.time()
     input_data = request.features
+    rows = input_data if isinstance(input_data, list) else [input_data]
+    if not rows or any(not isinstance(row, dict) or not row for row in rows):
+        raise HTTPException(status_code=400, detail="Provide a non-empty feature object or batch.")
+    metadata = await _enrich_deployment(deployment, db)
+    required = set(metadata.feature_names or [])
+    if required and any(set(row) != required for row in rows):
+        raise HTTPException(status_code=400, detail="Expected features: " + ", ".join(sorted(required)))
+
+    loaded_model, loaded_pipeline = _get_loaded_model_and_pipeline(model)
+    start_time = time.time()
 
     # Convert to DataFrame
     if isinstance(input_data, dict):
@@ -335,8 +330,10 @@ async def run_prediction(
                 p.steps_applied = loaded_pipeline.get("steps_applied", [])
                 p.steps_config = loaded_pipeline.get("steps_config", [])
                 X, _ = p.transform(df_input)
-        except Exception:
-            X = pd.get_dummies(df_input)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Could not transform input features.") from exc
+    elif model.pipeline_path:
+        raise HTTPException(status_code=503, detail="Trained preprocessing pipeline unavailable.")
     else:
         X = pd.get_dummies(df_input)
 
@@ -418,7 +415,7 @@ async def list_prediction_history(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Get recent prediction history for a deployment endpoint."""
-    stmt = select(Prediction).filter(
+    stmt = owned(Prediction, current_user).options(selectinload(Prediction.feedback)).filter(
         Prediction.deployment_id == deployment_id
     ).order_by(Prediction.created_at.desc()).limit(limit)
     result = await db.execute(stmt)
@@ -445,7 +442,7 @@ async def submit_prediction_feedback(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Phase 10 & 11: Continuous Learning User Feedback Loop."""
-    stmt = select(Prediction).filter(Prediction.id == prediction_id)
+    stmt = owned(Prediction, current_user).filter(Prediction.id == prediction_id)
     result = await db.execute(stmt)
     pred = result.scalars().first()
     if not pred:

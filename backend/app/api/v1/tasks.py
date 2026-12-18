@@ -4,24 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.api.deps import get_db, get_current_user
-from datetime import datetime
-from app.models.models import BackgroundTask, User, Project, PipelinePhase
+from app.api.deps import get_db, get_current_user, owned
+from app.models.models import BackgroundTask, User, Project
 from app.schemas.schemas import BackgroundTaskResponse
 
 router = APIRouter()
-
-# Map task types to pipeline phases upon completion
-TASK_PHASE_MAP = {
-    "profiling": PipelinePhase.PROFILED.value,
-    "fingerprinting": PipelinePhase.FINGERPRINTED.value,
-    "recommendation": PipelinePhase.RECOMMENDED.value,
-    "recommend": PipelinePhase.RECOMMENDED.value,
-    "meta_learning": PipelinePhase.RECOMMENDED.value,
-    "preprocessing": PipelinePhase.PREPROCESSED.value,
-    "training": PipelinePhase.DEPLOYED.value,
-}
-
 
 @router.get("/{task_id}", response_model=BackgroundTaskResponse)
 async def get_task_status(
@@ -30,7 +17,7 @@ async def get_task_status(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Get background task execution status and progress (0.0 to 1.0)."""
-    stmt = select(BackgroundTask).filter(BackgroundTask.id == task_id)
+    stmt = owned(BackgroundTask, current_user).filter(BackgroundTask.id == task_id)
     result = await db.execute(stmt)
     task = result.scalars().first()
     if not task:
@@ -42,18 +29,6 @@ async def get_task_status(
         proj_result = await db.execute(proj_stmt)
         project = proj_result.scalars().first()
         if project:
-            if task.status == "completed":
-                target_phase = TASK_PHASE_MAP.get(task.task_type)
-                if target_phase and project.phase != target_phase:
-                    # Do not downgrade project phase if already deployed
-                    if not (str(project.phase) == PipelinePhase.DEPLOYED.value):
-                        project.phase = target_phase
-                        project.phase_progress = 1.0
-                        if task.message:
-                            project.phase_message = task.message
-                        project.updated_at = datetime.utcnow()
-                        await db.commit()
-                        await db.refresh(project)
             project_phase = project.phase.value if hasattr(project.phase, "value") else str(project.phase)
 
     data = BackgroundTaskResponse.model_validate(task).model_dump()
@@ -68,7 +43,7 @@ async def list_project_tasks(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """List recent background tasks for a project."""
-    stmt = select(BackgroundTask).filter(
+    stmt = owned(BackgroundTask, current_user).filter(
         BackgroundTask.project_id == project_id
     ).order_by(BackgroundTask.created_at.desc()).limit(20)
     result = await db.execute(stmt)

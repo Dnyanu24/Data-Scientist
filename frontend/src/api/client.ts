@@ -1,7 +1,9 @@
 import axios from 'axios';
 
+export const API_ORIGIN = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8001').replace(/\/+$/, '');
+
 const api = axios.create({
-  baseURL: 'http://127.0.0.1:8001/api/v1', // Bypasses Vite proxy and connects straight to FastAPI
+  baseURL: `${API_ORIGIN}/api/v1`,
   headers: { 'Content-Type': 'application/json' },
 });
 
@@ -134,8 +136,6 @@ export const monitoringApi = {
 export const chatApi = {
   send: (projectId: number, message: string, history: { role: string; content: string }[]) =>
     api.post('/chat/', { project_id: projectId, message, conversation_history: history }),
-  // history is maintained client-side; backend has no separate history endpoint
-  history: (_projectId: number) => Promise.resolve({ data: { history: [] } }),
 };
 
 /* ─── Tasks ─────────────────────────────────────────────────────────── */

@@ -1,4 +1,5 @@
 import { useNavigate, useLocation } from 'react-router-dom';
+import { API_ORIGIN } from '../api/client';
 import { useAuth } from '../contexts/AuthContext';
 import {
   LayoutDashboard,
@@ -62,11 +63,11 @@ export default function Sidebar() {
         ))}
 
         <div className="nav-section-label" style={{ marginTop: 20 }}>Documentation</div>
-        <a className="nav-item" href="http://localhost:8001/docs" target="_blank" rel="noopener noreferrer">
+        <a className="nav-item" href={`${API_ORIGIN}/docs`} target="_blank" rel="noopener noreferrer">
           <span className="nav-icon"><BookOpen size={16} /></span>
           Swagger Docs
         </a>
-        <a className="nav-item" href="http://localhost:8001/redoc" target="_blank" rel="noopener noreferrer">
+        <a className="nav-item" href={`${API_ORIGIN}/redoc`} target="_blank" rel="noopener noreferrer">
           <span className="nav-icon"><FileText size={16} /></span>
           ReDoc
         </a>
@@ -79,7 +80,7 @@ export default function Sidebar() {
           </div>
           <div className="user-info">
             <div className="user-name">{user?.full_name || user?.username || 'Data Scientist'}</div>
-            <div className="user-email">{user?.email || 'admin@aidatascientist.io'}</div>
+            <div className="user-email">{user?.email}</div>
           </div>
           <LogOut size={14} style={{ color: '#94a3b8', flexShrink: 0 }} />
         </div>

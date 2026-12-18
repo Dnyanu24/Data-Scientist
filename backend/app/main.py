@@ -2,7 +2,10 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from sqlalchemy import text
+from app.api.deps import get_current_user, owned
+from app.database.session import AsyncSessionLocal
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -23,19 +26,8 @@ logger = logging.getLogger("ai_datascientist")
 async def lifespan(app: FastAPI):
     """Application startup and shutdown lifecycle handler."""
     logger.info("Initializing AI Data Scientist backend...")
-    # Initialize DB tables
-    try:
-        init_db()
-        logger.info("Database schema initialized.")
-    except Exception as e:
-        logger.error(f"Failed to initialize database schema: {e}")
-
-    # Seed Knowledge Base & Meta-learning experiences
-    try:
-        seed_all()
-        logger.info("Knowledge Base & Meta-Learning experiences ready.")
-    except Exception as e:
-        logger.warning(f"Seeding warning: {e}")
+    init_db()
+    seed_all()
 
     yield
 
@@ -52,7 +44,7 @@ app = FastAPI(
 # CORS Middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allow all for development & local pairing
+    allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -75,6 +67,11 @@ async def root():
 
 @app.get("/health")
 async def health_check():
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "unhealthy", "database": "unavailable"})
     return {
         "status": "healthy",
         "environment": settings.APP_ENV,
@@ -86,12 +83,19 @@ async def health_check():
 @app.websocket("/ws/tasks/{task_id}")
 async def task_websocket_endpoint(websocket: WebSocket, task_id: int):
     """Real-time task progress streaming over WebSocket."""
+    scheme, _, token = websocket.headers.get("authorization", "").partition(" ")
+    try:
+        async with AsyncSessionLocal() as db:
+            user = await get_current_user(token if scheme.lower() == "bearer" else "", db)
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     try:
         while True:
             db = SyncSessionLocal()
             try:
-                task = db.query(BackgroundTask).filter(BackgroundTask.id == task_id).first()
+                task = db.scalar(owned(BackgroundTask, user).where(BackgroundTask.id == task_id))
                 if task:
                     payload = {
                         "task_id": task.id,

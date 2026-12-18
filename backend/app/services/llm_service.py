@@ -24,11 +24,10 @@ class LLMService:
             elif self.provider == "local" and settings.LOCAL_LLM_URL:
                 return await self._generate_local(prompt, system_prompt, temperature, max_tokens)
             else:
-                # Fallback: intelligent rule-based response
-                return self._fallback_generate(prompt)
+                return "{}"
         except Exception as e:
-            logger.warning(f"LLM generation failed ({self.provider}): {e}. Using fallback.")
-            return self._fallback_generate(prompt)
+            logger.warning(f"LLM generation failed ({self.provider}): {e}. No generated result.")
+            return "{}"
 
     async def generate_json(self, prompt: str, system_prompt: Optional[str] = None) -> Dict[str, Any]:
         """Generate JSON response from LLM."""
@@ -40,7 +39,8 @@ class LLMService:
             lines = response.split("\n")
             response = "\n".join(lines[1:-1])
         try:
-            return json.loads(response)
+            result = json.loads(response)
+            return result if isinstance(result, dict) else {}
         except json.JSONDecodeError:
             logger.warning(f"Failed to parse LLM JSON response: {response[:200]}")
             return {}
@@ -96,40 +96,6 @@ class LLMService:
                 }
             )
             return response.json()["message"]["content"]
-
-    def _fallback_generate(self, prompt: str) -> str:
-        """Rule-based fallback when no LLM is available."""
-        prompt_lower = prompt.lower()
-
-        if "business goal" in prompt_lower or "understand" in prompt_lower:
-            return json.dumps({
-                "problem_type": "classification",
-                "key_objectives": ["Predict target variable accurately"],
-                "success_metrics": ["accuracy", "f1_score"],
-                "constraints": [],
-                "recommendations": ["Start with baseline models and iterate"]
-            })
-
-        if "recommend" in prompt_lower or "algorithm" in prompt_lower:
-            return json.dumps({
-                "recommendations": [
-                    {"algorithm": "random_forest", "reason": "Good general-purpose model"},
-                    {"algorithm": "xgboost", "reason": "Strong for tabular data"},
-                    {"algorithm": "logistic_regression", "reason": "Fast and interpretable"}
-                ]
-            })
-
-        if "preprocessing" in prompt_lower:
-            return json.dumps({
-                "steps": [
-                    {"step": "impute_numeric", "strategy": "median"},
-                    {"step": "impute_categorical", "strategy": "mode"},
-                    {"step": "scale_numeric", "strategy": "standard"},
-                    {"step": "encode_categorical", "strategy": "onehot"}
-                ]
-            })
-
-        return json.dumps({"response": "Proceeding with default configuration."})
 
 
 llm_service = LLMService()

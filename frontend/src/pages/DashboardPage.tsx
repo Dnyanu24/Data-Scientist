@@ -21,19 +21,14 @@ export default function DashboardPage() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
   const [showNew, setShowNew] = useState(false);
-  const [stats, setStats] = useState({
-    totalProjects: 0,
-    datasets: 0,
-    experiments: 0,
-    models: 0,
-  });
+  const [failed, setFailed] = useState(false);
+  const [stats, setStats] = useState<Record<string, number> | null>(null);
 
   const [form, setForm] = useState({
     name: '',
     description: '',
     business_goal: '',
     target_column: '',
-    dataset_type: 'Classification',
   });
   const [creating, setCreating] = useState(false);
   const { addToast } = useToast();
@@ -42,29 +37,19 @@ export default function DashboardPage() {
 
   const loadData = async () => {
     setLoading(true);
+    setFailed(false);
+    setStats(null);
     try {
-      const projRes = await projectsApi.list();
-      const projs: Project[] = projRes.data.projects || [];
-      setProjects(projs);
-
-      // Fetch knowledge stats
+      const result = await projectsApi.list();
+      setProjects(result.data.projects);
       try {
-        const kStats = await knowledgeApi.stats();
-        setStats({
-          totalProjects: projs.length,
-          datasets: (kStats.data.total_projects || projs.length) + 3,
-          experiments: kStats.data.historical_experiments || 12,
-          models: kStats.data.total_models_trained || 6,
-        });
+        setStats((await knowledgeApi.stats()).data);
       } catch {
-        setStats({
-          totalProjects: projs.length,
-          datasets: projs.length * 2 || 4,
-          experiments: 8,
-          models: 4,
-        });
+        addToast('Workspace counts are unavailable', 'error');
       }
     } catch {
+      setFailed(true);
+      setProjects([]);
       addToast('Failed to load projects', 'error');
     } finally {
       setLoading(false);
@@ -88,7 +73,7 @@ export default function DashboardPage() {
       });
       addToast('Project created successfully!', 'success');
       setShowNew(false);
-      setForm({ name: '', description: '', business_goal: '', target_column: '', dataset_type: 'Classification' });
+      setForm({ name: '', description: '', business_goal: '', target_column: '' });
       navigate(`/projects/${res.data.id}`);
     } catch {
       addToast('Failed to create project', 'error');
@@ -97,15 +82,15 @@ export default function DashboardPage() {
     }
   };
 
-  const activeProject = projects.find((p) => p.phase !== 'created') || projects[0];
+  const activeProject = projects[0];
 
   return (
     <div className="page-body">
-      {/* Top Welcome Header (Panel 2 Mockup) */}
+      {/* Top Welcome Header */}
       <div className="page-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div>
           <h1 className="page-title">
-            Good morning, {user?.full_name?.split(' ')[0] || user?.username || 'Data Scientist'}
+            Welcome, {user?.full_name?.split(' ')[0] || user?.username || 'Data Scientist'}
           </h1>
           <p className="page-desc">Here's what's happening with your AI Data Scientist platform.</p>
         </div>
@@ -119,12 +104,12 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* 4 Stat Cards in White and Light Blue (Panel 2 Mockup) */}
+      {/* 4 Stat Cards in White and Light Blue */}
       <div className="stats-grid">
         <div className="stat-card">
           <div className="stat-info">
             <span className="stat-label">Total Projects</span>
-            <span className="stat-value">{stats.totalProjects}</span>
+            <span className="stat-value">{loading || failed ? '—' : projects.length}</span>
           </div>
           <div className="stat-icon-wrapper blue"><FolderOpen size={20} /></div>
         </div>
@@ -132,7 +117,7 @@ export default function DashboardPage() {
         <div className="stat-card">
           <div className="stat-info">
             <span className="stat-label">Datasets</span>
-            <span className="stat-value">{stats.datasets}</span>
+            <span className="stat-value">{stats?.total_datasets ?? '—'}</span>
           </div>
           <div className="stat-icon-wrapper cyan"><Database size={20} /></div>
         </div>
@@ -140,7 +125,7 @@ export default function DashboardPage() {
         <div className="stat-card">
           <div className="stat-info">
             <span className="stat-label">Experiments</span>
-            <span className="stat-value">{stats.experiments}</span>
+            <span className="stat-value">{stats?.total_experiments ?? '—'}</span>
           </div>
           <div className="stat-icon-wrapper indigo"><FlaskConical size={20} /></div>
         </div>
@@ -148,25 +133,25 @@ export default function DashboardPage() {
         <div className="stat-card">
           <div className="stat-info">
             <span className="stat-label">Models</span>
-            <span className="stat-value">{stats.models}</span>
+            <span className="stat-value">{stats?.total_models_trained ?? '—'}</span>
           </div>
           <div className="stat-icon-wrapper green"><BrainCircuit size={20} /></div>
         </div>
       </div>
 
-      {/* Current Active Pipeline Widget (Panel 2 Mockup) */}
+      {/* Current Active Pipeline Widget */}
       {activeProject && (
         <div className="pipeline-widget">
           <div className="pipeline-header">
             <div>
               <div style={{ fontSize: 12, textTransform: 'uppercase', color: '#0284c7', fontWeight: 700, letterSpacing: 0.5 }}>
-                Current Pipeline
+                Latest Project
               </div>
               <h2 className="pipeline-title" style={{ marginTop: 2 }}>{activeProject.name}</h2>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
               <span className="badge badge-primary">
-                {activeProject.phase_message || 'Phase 6 of 11 - Adaptive Preprocessing'}
+                {activeProject.phase}
               </span>
               <button
                 className="btn btn-sm btn-outline-primary"
@@ -181,23 +166,23 @@ export default function DashboardPage() {
           <div style={{ marginTop: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, color: '#475569', marginBottom: 6 }}>
               <span>
-                {activeProject.phase_message || 'Phase 6 of 11 - Adaptive Preprocessing'}
+                {activeProject.phase_message || activeProject.phase}
               </span>
               <span style={{ fontWeight: 700, color: '#0284c7' }}>
-                {Math.round((activeProject.phase_progress || 0.55) * 100)}% Running...
+                {Math.round((activeProject.phase_progress ?? 0) * 100)}%
               </span>
             </div>
             <div className="progress-bar">
               <div
                 className="progress-fill animated"
-                style={{ width: `${Math.max(15, Math.round((activeProject.phase_progress || 0.55) * 100))}%` }}
+                style={{ width: `${Math.round((activeProject.phase_progress ?? 0) * 100)}%` }}
               />
             </div>
           </div>
         </div>
       )}
 
-      {/* Recent Projects Table (Panel 2 Mockup) */}
+      {/* Recent Projects Table */}
       <div className="card" style={{ marginTop: 24 }}>
         <div className="card-header">
           <div>
@@ -213,6 +198,8 @@ export default function DashboardPage() {
           <div className="loading-center">
             <span className="spinner" style={{ width: 36, height: 36 }} />
           </div>
+        ) : failed ? (
+          <p role="alert">Could not load projects. Try refreshing.</p>
         ) : projects.length === 0 ? (
           <div style={{ textAlign: 'center', padding: '48px 20px', background: '#f8fbff', borderRadius: 12 }}>
             <div style={{ marginBottom: 12, color: '#0284c7', display: 'flex', justifyContent: 'center' }}><FolderOpen size={48} strokeWidth={1.2} /></div>
@@ -242,7 +229,7 @@ export default function DashboardPage() {
                   const isDone = p.phase === 'deployed' || p.phase === 'trained';
                   const isBusy = p.phase === 'training' || p.phase === 'preprocessing';
                   const badgeClass = isDone ? 'badge-success' : isBusy ? 'badge-warning' : 'badge-primary';
-                  const statusLabel = isDone ? 'Completed' : isBusy ? 'Processing' : p.phase === 'created' ? 'Created' : 'Training';
+
 
                   return (
                     <tr key={p.id}>
@@ -259,12 +246,12 @@ export default function DashboardPage() {
                       </td>
                       <td>
                         <span className="badge badge-accent">
-                          {p.problem_type || 'Classification'}
+                          {p.problem_type || 'Undetermined'}
                         </span>
                       </td>
                       <td>
                         <span className={`badge ${badgeClass}`}>
-                          {statusLabel} ({p.phase})
+                          {p.phase}
                         </span>
                       </td>
                       <td style={{ minWidth: 120 }}>
@@ -272,11 +259,11 @@ export default function DashboardPage() {
                           <div className="progress-bar" style={{ height: 6 }}>
                             <div
                               className="progress-fill"
-                              style={{ width: `${Math.round((p.phase_progress || 0.1) * 100)}%` }}
+                              style={{ width: `${Math.round((p.phase_progress ?? 0) * 100)}%` }}
                             />
                           </div>
                           <span style={{ fontSize: 12, fontWeight: 600, color: '#64748b' }}>
-                            {Math.round((p.phase_progress || 0.1) * 100)}%
+                            {Math.round((p.phase_progress ?? 0) * 100)}%
                           </span>
                         </div>
                       </td>
@@ -297,7 +284,7 @@ export default function DashboardPage() {
         )}
       </div>
 
-      {/* Create Project Modal (Panel 3 Mockup) */}
+      {/* Create Project Modal */}
       {showNew && (
         <div className="modal-overlay" onClick={() => setShowNew(false)}>
           <div className="modal-content" onClick={(e) => e.stopPropagation()}>
@@ -321,7 +308,7 @@ export default function DashboardPage() {
                 <label className="form-label">Project Name *</label>
                 <input
                   className="form-input"
-                  placeholder="e.g. Customer Churn Analysis"
+                  placeholder="Project name"
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                   required
@@ -332,7 +319,7 @@ export default function DashboardPage() {
                 <label className="form-label">Description</label>
                 <input
                   className="form-input"
-                  placeholder="e.g. Predict customer churn using historical behavior"
+                  placeholder="Describe your dataset"
                   value={form.description}
                   onChange={(e) => setForm({ ...form, description: e.target.value })}
                 />
@@ -343,38 +330,17 @@ export default function DashboardPage() {
                 <textarea
                   className="form-textarea"
                   rows={3}
-                  placeholder="e.g. Identify key factors and build a model to predict customer churn to reduce attrition by 15%."
+                  placeholder="What would you like to predict?"
                   value={form.business_goal}
                   onChange={(e) => setForm({ ...form, business_goal: e.target.value })}
                 />
               </div>
 
-              {/* Dataset Type Selector (Panel 3 Mockup) */}
               <div className="form-group">
-                <label className="form-label">Dataset / Problem Type</label>
-                <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
-                  {['Classification', 'Regression', 'Clustering'].map((type) => (
-                    <button
-                      key={type}
-                      type="button"
-                      onClick={() => setForm({ ...form, dataset_type: type })}
-                      style={{
-                        flex: 1,
-                        padding: '9px 12px',
-                        borderRadius: 8,
-                        border: form.dataset_type === type ? '2px solid #0284c7' : '1px solid #dbeafe',
-                        background: form.dataset_type === type ? '#e0f2fe' : '#ffffff',
-                        color: form.dataset_type === type ? '#0284c7' : '#475569',
-                        fontWeight: 600,
-                        fontSize: 13,
-                        cursor: 'pointer',
-                        transition: 'all 0.2s',
-                      }}
-                    >
-                      {type}
-                    </button>
-                  ))}
-                </div>
+                <label className="form-label">Target column (optional)</label>
+                <input className="form-input" value={form.target_column}
+                  placeholder="Exact column name, or leave blank for automatic detection"
+                  onChange={e => setForm({ ...form, target_column: e.target.value })} />
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 24 }}>

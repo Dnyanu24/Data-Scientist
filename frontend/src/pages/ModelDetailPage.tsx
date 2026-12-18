@@ -14,11 +14,12 @@ export default function ModelDetailPage() {
   const [evaluation, setEval] = useState<Record<string, unknown> | null>(null);
   const [explain, setExplain] = useState<Record<string, unknown> | null>(null);
   const [activeTab, setActiveTab] = useState('metrics');
+  const [failed, setFailed] = useState(false);
   const [deploying, setDeploying] = useState(false);
 
   useEffect(() => {
     const id = Number(modelId);
-    experimentsApi.getModel(id).then((r) => setModel(r.data)).catch(() => {});
+    experimentsApi.getModel(id).then((r) => setModel(r.data)).catch(() => setFailed(true));
     experimentsApi.getEvaluation(id).then((r) => setEval(r.data)).catch(() => {});
     experimentsApi.getExplainability(id).then((r) => setExplain(r.data)).catch(() => {});
   }, [modelId]);
@@ -33,6 +34,7 @@ export default function ModelDetailPage() {
     finally { setDeploying(false); }
   };
 
+  if (failed) return <p role="alert">Model details unavailable.</p>;
   if (!model) return <div className="loading-center"><div className="spinner" style={{ width: 40, height: 40 }} /></div>;
 
   const metrics = (model.metrics as Record<string, number>) || {};
@@ -95,7 +97,7 @@ export default function ModelDetailPage() {
               <ResponsiveContainer width="100%" height={260}>
                 <BarChart data={metricsData}>
                   <XAxis dataKey="name" tick={{ fontSize: 11, fill: 'var(--text-muted)' }} />
-                  <YAxis tick={{ fontSize: 11, fill: 'var(--text-muted)' }} domain={[0, 1]} />
+                  <YAxis tick={{ fontSize: 11, fill: 'var(--text-muted)' }} />
                   <Tooltip contentStyle={{ background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: 8, fontSize: 13 }} />
                   <Bar dataKey="value" radius={[4, 4, 0, 0]}>
                     {metricsData.map((_, i) => (

@@ -281,7 +281,7 @@ class DeploymentResponse(BaseModel):
     problem_type: Optional[str] = None
     metrics: Optional[Dict[str, Any]] = None
     feature_names: Optional[List[str]] = None
-    sample_input: Optional[Dict[str, Any]] = None
+    feature_types: Optional[Dict[str, str]] = None
 
     class Config:
         from_attributes = True

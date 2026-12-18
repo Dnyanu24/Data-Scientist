@@ -31,12 +31,7 @@ export default function ChatPage() {
 
   useEffect(() => {
     projectsApi.get(Number(projectId)).then((r) => setProject(r.data)).catch(() => {});
-    chatApi.history(Number(projectId))
-      .then((r) => {
-        const hist = r.data?.history || [];
-        setMessages(hist);
-      })
-      .catch(() => {});
+    setMessages([]);
   }, [projectId]);
 
   useEffect(() => {
@@ -55,8 +50,7 @@ export default function ChatPage() {
       const aiMsg: Message = { role: 'assistant', content: r.data.response || r.data.message || 'No response' };
       setMessages((m) => [...m, aiMsg]);
     } catch {
-      addToast('Chat failed', 'error');
-      setMessages((m) => [...m, { role: 'assistant', content: 'Sorry, I encountered an error. Please try again.' }]);
+      addToast('Chat unavailable. Check the server connection and AI provider settings.', 'error');
     } finally { setLoading(false); }
   }, [input, loading, messages, projectId, addToast]);
 

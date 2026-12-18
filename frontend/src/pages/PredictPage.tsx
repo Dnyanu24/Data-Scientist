@@ -1,12 +1,22 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, Rocket, Zap, CheckCircle2, Clock } from 'lucide-react';
-import { deploymentsApi, projectsApi } from '../api/client';
+import { deploymentsApi } from '../api/client';
 import { useToast } from '../contexts/ToastContext';
 
 export default function PredictPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
+  return (
+    <div className="page-body">
+      <button className="btn btn-secondary" onClick={() => navigate(`/projects/${projectId}`)}><ArrowLeft size={16} /> Back</button>
+      <h1 className="page-title">Real-time Prediction</h1>
+      <PredictionPanel projectId={Number(projectId)} />
+    </div>
+  );
+}
+
+export function PredictionPanel({ projectId }: { projectId: number }) {
   const { addToast } = useToast();
 
   const [deployments, setDeployments] = useState<Array<Record<string, unknown>>>([]);
@@ -15,26 +25,31 @@ export default function PredictPage() {
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
   const [history, setHistory] = useState<unknown[]>([]);
   const [loading, setLoading] = useState(false);
-  const [project, setProject] = useState<Record<string, unknown> | null>(null);
+  const [state, setState] = useState('loading');
 
   useEffect(() => {
-    projectsApi.get(Number(projectId)).then((r) => setProject(r.data)).catch(() => {});
-    deploymentsApi.list(Number(projectId))
-      .then((r) => {
-        setDeployments(r.data);
-        const active = r.data.find((d: Record<string, unknown>) => d.status === 'active');
-        if (active) setSelectedDeploy(active.id as number);
-      })
-      .catch(() => {});
+    deploymentsApi.list(projectId).then(r => {
+      const active = r.data.filter((d: { status: string }) => d.status === 'active');
+      setDeployments(active);
+      setSelectedDeploy(active[0]?.id ?? null);
+      setState('ready');
+    }).catch(() => setState('error'));
   }, [projectId]);
 
   useEffect(() => {
+    setHistory([]);
+    setResult(null);
+    setJsonInput('');
     if (!selectedDeploy) return;
-    deploymentsApi.history(selectedDeploy).then((r) => setHistory(r.data)).catch(() => {});
-  }, [selectedDeploy]);
+    let ignore = false;
+    deploymentsApi.history(selectedDeploy).then(r => { if (!ignore) setHistory(r.data); })
+      .catch(() => { if (!ignore) addToast('Prediction history unavailable', 'error'); });
+    return () => { ignore = true; };
+  }, [selectedDeploy, addToast]);
 
   const predict = async () => {
     if (!selectedDeploy) return addToast('Select a deployment', 'error');
+    setResult(null);
     let features: Record<string, unknown>;
     try {
       features = JSON.parse(jsonInput);
@@ -49,33 +64,15 @@ export default function PredictPage() {
       deploymentsApi.history(selectedDeploy).then((hr) => setHistory(hr.data)).catch(() => {});
     } catch (e: unknown) {
       const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail || 'Prediction failed';
-      addToast(msg, 'error');
+      addToast(typeof msg === 'string' ? msg : 'Invalid prediction request', 'error');
     } finally { setLoading(false); }
   };
 
-  const loadSampleInput = () => {
-    if (!project || !project.columns_info) {
-      // Generate a generic sample
-      const sample: Record<string, unknown> = { feature_1: 0, feature_2: 0 };
-      setJsonInput(JSON.stringify(sample, null, 2));
-      return;
-    }
-  };
-
+  const features = deployments.find(d => d.id === selectedDeploy)?.feature_names as string[] | undefined;
+  if (state === 'loading') return <p>Loading deployments…</p>;
+  if (state === 'error') return <p role="alert">Could not load deployments.</p>;
   return (
-    <div className="page-body">
-      <div className="page-header flex items-center gap-4">
-        <button className="btn btn-secondary btn-sm" onClick={() => navigate(`/projects/${projectId}`)} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <ArrowLeft size={16} /> Back
-        </button>
-        <div>
-          <h1 className="page-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Zap size={22} color="#0284c7" /> Real-time Prediction
-          </h1>
-          <p className="page-desc">Run inference against deployed model</p>
-        </div>
-      </div>
-
+    <>
       {deployments.length === 0 ? (
         <div className="empty-state">
           <div className="empty-icon"><Rocket size={32} /></div>
@@ -88,7 +85,7 @@ export default function PredictPage() {
           <div>
             <div className="card" style={{ marginBottom: 16 }}>
               <div className="card-title" style={{ marginBottom: 16 }}>Select Deployment</div>
-              <select className="form-select" value={selectedDeploy || ''} onChange={(e) => setSelectedDeploy(Number(e.target.value))}>
+              <select disabled={loading} className="form-select" value={selectedDeploy || ''} onChange={(e) => setSelectedDeploy(Number(e.target.value))}>
                 {deployments.map((d) => (
                   <option key={d.id as number} value={d.id as number}>
                     {d.endpoint_name as string} ({d.status as string})
@@ -100,14 +97,15 @@ export default function PredictPage() {
             <div className="card">
               <div className="card-header">
                 <div className="card-title">Input Features (JSON)</div>
-                <button className="btn btn-secondary btn-sm" onClick={loadSampleInput}>Sample</button>
+
               </div>
+              {features?.length ? <p>Required features — {features.join(', ')}</p> : null}
               <textarea
                 className="form-textarea"
                 style={{ fontFamily: 'var(--font-mono)', minHeight: 240, fontSize: 13 }}
                 value={jsonInput}
                 onChange={(e) => setJsonInput(e.target.value)}
-                placeholder='{"feature_1": 1.5, "feature_2": "category_A", ...}'
+                placeholder="Enter a JSON object or an array of rows"
               />
               <button className="btn btn-primary w-full" style={{ marginTop: 12, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }} onClick={predict} disabled={loading}>
                 {loading ? <span className="spinner" /> : <Zap size={16} />}
@@ -169,6 +167,6 @@ export default function PredictPage() {
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

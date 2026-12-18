@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.api.deps import get_db, get_current_user
+from app.api.deps import get_db, get_current_user, owned
 from app.models.models import (
     Project, AlgorithmRecommendation, PreprocessingConfig,
     BackgroundTask, User, PipelinePhase
@@ -62,7 +62,7 @@ async def get_algorithm_recommendations(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Get ranked list of recommended algorithms with score breakdown and reasoning."""
-    stmt = select(AlgorithmRecommendation).filter(
+    stmt = owned(AlgorithmRecommendation, current_user).filter(
         AlgorithmRecommendation.project_id == project_id
     ).order_by(AlgorithmRecommendation.recommendation_score.desc())
     result = await db.execute(stmt)
@@ -114,7 +114,7 @@ async def get_preprocessing_config(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Get the adaptive preprocessing configuration and generated transformation steps."""
-    stmt = select(PreprocessingConfig).filter(PreprocessingConfig.project_id == project_id)
+    stmt = owned(PreprocessingConfig, current_user).filter(PreprocessingConfig.project_id == project_id)
     result = await db.execute(stmt)
     config = result.scalars().first()
     if not config:
@@ -130,7 +130,7 @@ async def update_preprocessing_config(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Allow user customization of pipeline transformation steps."""
-    stmt = select(PreprocessingConfig).filter(PreprocessingConfig.project_id == project_id)
+    stmt = owned(PreprocessingConfig, current_user).filter(PreprocessingConfig.project_id == project_id)
     result = await db.execute(stmt)
     config = result.scalars().first()
     if not config:

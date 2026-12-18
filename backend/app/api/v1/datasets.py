@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Q
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.api.deps import get_db, get_current_user
+from app.api.deps import get_db, get_current_user, owned
 from app.core.config import settings
 from app.models.models import (
     Project, Dataset, DatasetFingerprint, BackgroundTask,
@@ -25,6 +25,20 @@ from app.workers.tasks import (
 from app.ml.fingerprinting import fingerprinter
 
 router = APIRouter()
+
+
+@router.get("/")
+async def list_workspace_datasets(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Any:
+    """List the owner's datasets without loading full project reports."""
+    stmt = owned(Dataset, current_user).with_only_columns(
+        Dataset.id, Dataset.project_id, Project.name.label("project_name"),
+        Dataset.original_filename, Dataset.file_type,
+        Dataset.num_rows, Dataset.num_columns, Dataset.profile_report.isnot(None).label("profiled"),
+    ).order_by(Dataset.created_at.desc())
+    return [dict(row) for row in (await db.execute(stmt)).mappings()]
 
 
 @router.post("/upload")
@@ -152,7 +166,7 @@ async def list_project_datasets(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """List all datasets for a project."""
-    stmt = select(Dataset).filter(Dataset.project_id == project_id).order_by(Dataset.created_at.desc())
+    stmt = owned(Dataset, current_user).filter(Dataset.project_id == project_id).order_by(Dataset.created_at.desc())
     result = await db.execute(stmt)
     datasets = result.scalars().all()
     return [DatasetResponse.model_validate(d) for d in datasets]
@@ -165,7 +179,7 @@ async def get_dataset(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Get dataset metadata."""
-    stmt = select(Dataset).filter(Dataset.id == dataset_id)
+    stmt = owned(Dataset, current_user).filter(Dataset.id == dataset_id)
     result = await db.execute(stmt)
     dataset = result.scalars().first()
     if not dataset:
@@ -182,7 +196,7 @@ async def get_dataset_preview(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Get paginated row preview of dataset."""
-    stmt = select(Dataset).filter(Dataset.id == dataset_id)
+    stmt = owned(Dataset, current_user).filter(Dataset.id == dataset_id)
     result = await db.execute(stmt)
     dataset = result.scalars().first()
     if not dataset or not os.path.exists(dataset.file_path):
@@ -195,7 +209,7 @@ async def get_dataset_preview(
         df = pd.read_excel(dataset.file_path, skiprows=range(1, skip + 1), nrows=page_size)
 
     # Clean NaN for JSON serialization
-    records = df.where(pd.notnull(df), None).to_dict(orient="records")
+    records = df.astype(object).where(pd.notnull(df), None).to_dict(orient="records")
 
     return {
         "dataset_id": dataset_id,
@@ -214,7 +228,7 @@ async def trigger_profiling(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Phase 2: Trigger Intelligent Data Profiling & Quality Analysis."""
-    stmt = select(Dataset).filter(Dataset.id == dataset_id)
+    stmt = owned(Dataset, current_user).filter(Dataset.id == dataset_id)
     result = await db.execute(stmt)
     dataset = result.scalars().first()
     if not dataset:
@@ -244,7 +258,7 @@ async def get_profiling_results(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Get full profiling results, schema detection, and data quality metrics."""
-    stmt = select(Dataset).filter(Dataset.id == dataset_id)
+    stmt = owned(Dataset, current_user).filter(Dataset.id == dataset_id)
     result = await db.execute(stmt)
     dataset = result.scalars().first()
     if not dataset:
@@ -267,7 +281,7 @@ async def trigger_fingerprinting(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Phase 3: Trigger Dataset Fingerprinting (128-dim statistical embedding)."""
-    stmt = select(Dataset).filter(Dataset.id == dataset_id)
+    stmt = owned(Dataset, current_user).filter(Dataset.id == dataset_id)
     result = await db.execute(stmt)
     dataset = result.scalars().first()
     if not dataset:
@@ -296,7 +310,7 @@ async def get_fingerprint(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Get dataset fingerprint and meta-features."""
-    stmt = select(DatasetFingerprint).filter(DatasetFingerprint.dataset_id == dataset_id)
+    stmt = owned(DatasetFingerprint, current_user).filter(DatasetFingerprint.dataset_id == dataset_id)
     result = await db.execute(stmt)
     fp = result.scalars().first()
     if not fp:
@@ -317,7 +331,7 @@ async def get_similar_historical_datasets(
     cosine similarity to find the most similar datasets, which algorithms worked best,
     and recommended hyperparameter priors.
     """
-    stmt = select(DatasetFingerprint).filter(DatasetFingerprint.dataset_id == dataset_id)
+    stmt = owned(DatasetFingerprint, current_user).filter(DatasetFingerprint.dataset_id == dataset_id)
     result = await db.execute(stmt)
     fp = result.scalars().first()
     if not fp or fp.embedding is None:
@@ -330,8 +344,10 @@ async def get_similar_historical_datasets(
 
     target_embedding = list(fp.embedding)
 
-    # Query all historical experience records
-    exp_stmt = select(ExperienceRecord)
+    # Only prior runs from other projects of the same owner.
+    exp_stmt = owned(ExperienceRecord, current_user).where(
+        ExperienceRecord.project_id != fp.project_id, ExperienceRecord.problem_type == fp.problem_type
+    )
     exp_res = await db.execute(exp_stmt)
     experiences = exp_res.scalars().all()
 

@@ -1,5 +1,5 @@
 """API dependencies including database sessions and JWT authentication."""
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import jwt, JWTError
@@ -9,11 +9,10 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.database.session import AsyncSessionLocal, SyncSessionLocal
-from app.models.models import User
+from app.models.models import Project, User
 
 oauth2_scheme = OAuth2PasswordBearer(
     tokenUrl=f"/api/v1/auth/login",
-    auto_error=False
 )
 
 
@@ -36,32 +35,10 @@ def get_sync_db():
 
 
 async def get_current_user(
-    token: Optional[str] = Depends(oauth2_scheme),
+    token: str = Depends(oauth2_scheme),
     db: AsyncSession = Depends(get_db),
 ) -> User:
-    """Validate JWT token and return the authenticated user.
-    
-    If no token provided, creates or retrieves a default developer user
-    so that local testing and frontend exploration work seamlessly without friction.
-    """
-    if not token:
-        # Development / Guest fallback user
-        result = await db.execute(select(User).filter(User.username == "admin"))
-        user = result.scalars().first()
-        if not user:
-            from app.core.security import get_password_hash
-            user = User(
-                email="admin@aidatascientist.io",
-                username="admin",
-                full_name="AI Data Scientist Admin",
-                hashed_password=get_password_hash("admin123"),
-                is_active=True,
-            )
-            db.add(user)
-            await db.commit()
-            await db.refresh(user)
-        return user
-
+    """Require an access token issued for an active account."""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
@@ -71,7 +48,7 @@ async def get_current_user(
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
         user_id: str = payload.get("sub")
-        if user_id is None:
+        if payload.get("type") != "access" or not user_id or not user_id.isdecimal():
             raise credentials_exception
     except (JWTError, ValidationError):
         raise credentials_exception
@@ -83,3 +60,8 @@ async def get_current_user(
     if not user.is_active:
         raise HTTPException(status_code=400, detail="Inactive user")
     return user
+
+
+def owned(model, user: User):
+    """Scope project-bound rows to the authenticated owner."""
+    return select(model).join(Project, model.project_id == Project.id).where(Project.owner_id == user.id)

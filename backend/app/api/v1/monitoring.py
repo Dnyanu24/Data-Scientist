@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.api.deps import get_db, get_current_user
+from app.api.deps import get_db, get_current_user, owned
 from app.models.models import (
     Project, Dataset, TrainedModel, Deployment, Prediction,
     DriftRecord, User
@@ -25,7 +25,7 @@ async def get_deployment_monitoring(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Phase 9 & 11: Real-time Drift Monitoring & Observability Dashboard."""
-    stmt = select(Deployment).filter(Deployment.id == deployment_id)
+    stmt = owned(Deployment, current_user).filter(Deployment.id == deployment_id)
     result = await db.execute(stmt)
     deployment = result.scalars().first()
     if not deployment:
@@ -46,9 +46,9 @@ async def get_deployment_monitoring(
     predictions = pred_res.scalars().all()
 
     latencies = [p.latency_ms for p in predictions if p.latency_ms is not None]
-    avg_lat = round(float(np.mean(latencies)), 2) if latencies else 0.0
-    p95_lat = round(float(np.percentile(latencies, 95)), 2) if latencies else 0.0
-    p99_lat = round(float(np.percentile(latencies, 99)), 2) if latencies else 0.0
+    avg_lat = round(float(np.mean(latencies)), 2) if latencies else None
+    p95_lat = round(float(np.percentile(latencies, 95)), 2) if latencies else None
+    p99_lat = round(float(np.percentile(latencies, 99)), 2) if latencies else None
 
     return {
         "deployment_id": deployment_id,
@@ -83,7 +83,7 @@ async def trigger_drift_check(
     current_user: User = Depends(get_current_user),
 ) -> Any:
     """Trigger statistical drift analysis comparing recent inference logs against baseline training data."""
-    stmt = select(Deployment).filter(Deployment.id == deployment_id)
+    stmt = owned(Deployment, current_user).filter(Deployment.id == deployment_id)
     result = await db.execute(stmt)
     deployment = result.scalars().first()
     if not deployment:
@@ -92,6 +92,8 @@ async def trigger_drift_check(
     try:
         # Fetch reference dataset
         ds_stmt = select(Dataset).filter(Dataset.project_id == deployment.project_id).order_by(Dataset.created_at.desc())
+        if (deployment.config or {}).get("dataset_id"):
+            ds_stmt = ds_stmt.where(Dataset.id == deployment.config["dataset_id"])
         ds_res = await db.execute(ds_stmt)
         dataset = ds_res.scalars().first()
         if not dataset or not os.path.exists(dataset.file_path):
@@ -137,6 +139,9 @@ async def trigger_drift_check(
 
         drift_report = drift_monitor.detect_data_drift(ref_df, cur_df, common_features)
 
+        if not drift_report["features"]:
+            return {"status": "skipped", "message": "No testable feature values."}
+
         # Persist drift records
         for feat, f_info in drift_report.get("features", {}).items():
             rec = DriftRecord(
@@ -162,7 +167,5 @@ async def trigger_drift_check(
         }
     except HTTPException:
         raise
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Drift error: {str(e)} \n {traceback.format_exc()}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Drift analysis failed.") from exc
